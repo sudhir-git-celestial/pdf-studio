@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import os
+import re
+import secrets
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from services.security import AccessDeniedError
 
 
 class FileNotFoundInStoreError(Exception):
@@ -36,6 +40,8 @@ class FileRecord:
     parent_id: str | None = None
     op: str | None = None
     converted_from: str | None = None
+    owner_session_id: str = "default"
+    stripped_active_content: dict[str, int] = field(default_factory=dict)
     extra: dict[str, Any] = field(default_factory=dict)
 
     def to_metadata(self) -> dict[str, Any]:
@@ -51,6 +57,7 @@ class FileRecord:
             "parent_id": self.parent_id,
             "op": self.op,
             "converted_from": self.converted_from,
+            "stripped_active_content": self.stripped_active_content,
         }
 
 
@@ -65,15 +72,67 @@ class AssetRecord:
     created_at: float
     last_accessed: float
     original_name: str = "attachment.bin"
+    owner_session_id: str = "default"
+
+
+@dataclass
+class ImageRecord:
+    """Metadata for a temporary image version stored by UUID."""
+
+    image_id: str
+    path: Path
+    ext: str
+    mime_type: str
+    width: int
+    height: int
+    size_bytes: int
+    mode: str
+    has_alpha: bool
+    created_at: float
+    last_accessed: float
+    parent_id: str | None = None
+    op: str | None = None
+    owner_session_id: str = "default"
+    no_expire: bool = False
+    extra: dict[str, Any] = field(default_factory=dict)
+
+    def to_metadata(self) -> dict[str, Any]:
+        """Serialize safe operational metadata (never image contents)."""
+        data = {
+            "image_id": self.image_id,
+            "ext": self.ext,
+            "mime_type": self.mime_type,
+            "width": self.width,
+            "height": self.height,
+            "size_bytes": self.size_bytes,
+            "mode": self.mode,
+            "has_alpha": self.has_alpha,
+            "parent_id": self.parent_id,
+            "op": self.op,
+        }
+        if self.extra:
+            data.update(self.extra)
+        return data
+
+
+_TOKEN_PART_RE = re.compile(r"^[A-Za-z0-9_-]{12,64}$")
 
 
 def validate_uuid(file_id: str) -> str:
-    """Validate and normalize a UUID string to prevent path traversal."""
+    """Validate an unguessable `{uuid4}.{token}` or bare `uuid4` identifier to block path traversal."""
+    if not file_id or not isinstance(file_id, str):
+        raise InvalidFileIdError("Invalid file identifier.")
+    if "." in file_id:
+        uuid_part, token_part = file_id.split(".", 1)
+        if not _TOKEN_PART_RE.match(token_part):
+            raise InvalidFileIdError("Invalid file identifier.")
+    else:
+        uuid_part = file_id
     try:
-        parsed = uuid.UUID(file_id)
+        parsed = uuid.UUID(uuid_part)
     except (ValueError, AttributeError, TypeError) as exc:
         raise InvalidFileIdError("Invalid file identifier.") from exc
-    return str(parsed)
+    return f"{parsed}.{token_part}" if "." in file_id else str(parsed)
 
 
 class TempFileStore:
@@ -84,6 +143,7 @@ class TempFileStore:
         self.ttl_seconds = ttl_seconds
         self._records: dict[str, FileRecord] = {}
         self._assets: dict[str, AssetRecord] = {}
+        self._images: dict[str, ImageRecord] = {}
         self._lock = threading.RLock()
         self.base_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -103,11 +163,14 @@ class TempFileStore:
         parent_id: str | None = None,
         op: str | None = None,
         converted_from: str | None = None,
+        owner_session_id: str = "default",
+        stripped_active_content: dict[str, int] | None = None,
     ) -> FileRecord:
-        """Persist validated PDF bytes under a new UUID filename."""
-        file_id = str(uuid.uuid4())
-        target_path = self.base_dir / f"{file_id}.pdf"
-        tmp_path = self.base_dir / f".{file_id}.tmp"
+        """Persist validated PDF bytes under a new UUID filename with unguessable token ID."""
+        disk_uuid = str(uuid.uuid4())
+        file_id = f"{disk_uuid}.{secrets.token_urlsafe(16)}"
+        target_path = self.base_dir / f"{disk_uuid}.pdf"
+        tmp_path = self.base_dir / f".{disk_uuid}.tmp"
         now = time.time()
 
         tmp_path.write_bytes(pdf_bytes)
@@ -127,18 +190,22 @@ class TempFileStore:
             parent_id=parent_id,
             op=op,
             converted_from=converted_from,
+            owner_session_id=owner_session_id,
+            stripped_active_content=stripped_active_content or {},
         )
         with self._lock:
             self._records[file_id] = record
         return record
 
-    def get_record(self, file_id: str) -> FileRecord:
-        """Retrieve metadata for an active, unexpired file UUID."""
+    def get_record(self, file_id: str, *, session_id: str | None = None) -> FileRecord:
+        """Retrieve metadata for an active, unexpired file ID while enforcing session ownership."""
         normalized_id = validate_uuid(file_id)
         with self._lock:
             record = self._records.get(normalized_id)
             if record is None:
-                raise FileNotFoundInStoreError("File not found or expired.")
+                raise FileNotFoundInStoreError("Session expired or file not found, please upload again.")
+            if session_id is not None and record.owner_session_id != session_id:
+                raise AccessDeniedError("Access denied: file belongs to another session.")
             now = time.time()
             if now - record.last_accessed > self.ttl_seconds:
                 self._delete_unlocked(normalized_id)
@@ -149,9 +216,9 @@ class TempFileStore:
             record.last_accessed = now
             return record
 
-    def read_bytes(self, file_id: str) -> bytes:
-        """Read raw PDF bytes for an active file UUID."""
-        record = self.get_record(file_id)
+    def read_bytes(self, file_id: str, *, session_id: str | None = None) -> bytes:
+        """Read raw PDF bytes for an active file ID owned by `session_id`."""
+        record = self.get_record(file_id, session_id=session_id)
         try:
             return record.path.read_bytes()
         except FileNotFoundError as exc:
@@ -159,16 +226,55 @@ class TempFileStore:
                 self._records.pop(record.file_id, None)
             raise FileNotFoundInStoreError("File is no longer available.") from exc
 
-    def delete(self, file_id: str) -> bool:
-        """Delete a file UUID from memory and disk."""
+    def delete(self, file_id: str, *, session_id: str | None = None) -> bool:
+        """Delete a file ID from memory and disk."""
         normalized_id = validate_uuid(file_id)
         with self._lock:
+            if session_id is not None:
+                rec = self._records.get(normalized_id)
+                if rec is not None and rec.owner_session_id != session_id:
+                    raise AccessDeniedError("Access denied: file belongs to another session.")
             return self._delete_unlocked(normalized_id)
+
+    def delete_session(self, session_id: str) -> int:
+        """Immediately wipe all PDF versions and assets owned by `session_id` from memory & disk."""
+        removed = 0
+        with self._lock:
+            fids = [fid for fid, r in self._records.items() if r.owner_session_id == session_id]
+            for fid in fids:
+                if self._delete_unlocked(fid):
+                    removed += 1
+            aids = [aid for aid, a in self._assets.items() if a.owner_session_id == session_id]
+            for aid in aids:
+                rec = self._assets.pop(aid, None)
+                if rec and rec.path.exists():
+                    try:
+                        rec.path.unlink()
+                        removed += 1
+                    except OSError:
+                        pass
+            iids = [iid for iid, img in self._images.items() if img.owner_session_id == session_id]
+            for iid in iids:
+                if self._delete_image_unlocked(iid):
+                    removed += 1
+        return removed
+
+    def _delete_image_unlocked(self, image_id: str) -> bool:
+        record = self._images.pop(image_id, None)
+        removed = record is not None
+        if record and record.path.exists():
+            try:
+                record.path.unlink()
+                removed = True
+            except OSError:
+                pass
+        return removed
 
     def _delete_unlocked(self, file_id: str) -> bool:
         record = self._records.pop(file_id, None)
         removed = record is not None
-        target = record.path if record else (self.base_dir / f"{file_id}.pdf")
+        disk_uuid = file_id.split(".", 1)[0]
+        target = record.path if record else (self.base_dir / f"{disk_uuid}.pdf")
         try:
             if target.exists():
                 target.unlink()
@@ -205,10 +311,21 @@ class TempFileStore:
                     except OSError:
                         pass
 
+            expired_images = [
+                iid
+                for iid, rec in self._images.items()
+                if not rec.no_expire and (current - rec.last_accessed > self.ttl_seconds)
+            ]
+            for iid in expired_images:
+                if self._delete_image_unlocked(iid):
+                    removed_count += 1
+
             # Also clean any orphaned files left in base_dir past TTL
-            known_paths = {rec.path for rec in self._records.values()} | {
-                rec.path for rec in self._assets.values()
-            }
+            known_paths = (
+                {rec.path for rec in self._records.values()}
+                | {rec.path for rec in self._assets.values()}
+                | {rec.path for rec in self._images.values()}
+            )
             if self.base_dir.exists():
                 for entry in self.base_dir.iterdir():
                     if entry in known_paths:
@@ -227,18 +344,24 @@ class TempFileStore:
         data: bytes,
         ext: str,
         original_name: str | None = None,
+        owner_session_id: str = "default",
     ) -> AssetRecord:
-        """Persist a validated auxiliary asset (e.g. image/attachment) under a UUID filename."""
-        asset_id = str(uuid.uuid4())
+        """Persist a validated auxiliary asset under a UUID filename with unguessable token."""
+        disk_uuid = str(uuid.uuid4())
+        asset_id = f"{disk_uuid}.{secrets.token_urlsafe(16)}"
         safe_ext = "".join(ch for ch in ext.lower() if ch.isalnum()) or "bin"
-        target_path = self.base_dir / f"{asset_id}.{safe_ext}"
-        tmp_path = self.base_dir / f".{asset_id}.tmp"
+        target_path = self.base_dir / f"{disk_uuid}.{safe_ext}"
+        tmp_path = self.base_dir / f".{disk_uuid}.tmp"
         now = time.time()
 
         tmp_path.write_bytes(data)
         tmp_path.replace(target_path)
 
-        safe_name = Path(original_name or f"attachment.{safe_ext}").name or f"attachment.{safe_ext}"
+        raw_basename = Path((original_name or "").replace("\\", "/")).name
+        cleaned_name = "".join(
+            ch for ch in raw_basename if ch.isalnum() or ch in ("-", "_", ".", " ")
+        ).strip(". ")
+        safe_name = cleaned_name[:120] or f"attachment.{safe_ext}"
         record = AssetRecord(
             asset_id=asset_id,
             path=target_path,
@@ -247,18 +370,21 @@ class TempFileStore:
             created_at=now,
             last_accessed=now,
             original_name=safe_name,
+            owner_session_id=owner_session_id,
         )
         with self._lock:
             self._assets[asset_id] = record
         return record
 
-    def get_asset_record(self, asset_id: str) -> AssetRecord:
-        """Retrieve metadata for an active, unexpired asset UUID."""
+    def get_asset_record(self, asset_id: str, *, session_id: str | None = None) -> AssetRecord:
+        """Retrieve metadata for an active, unexpired asset ID while enforcing session ownership."""
         normalized_id = validate_uuid(asset_id)
         with self._lock:
             rec = self._assets.get(normalized_id)
             if rec is None:
                 raise FileNotFoundInStoreError("Asset not found or expired.")
+            if session_id is not None and rec.owner_session_id != session_id:
+                raise AccessDeniedError("Access denied: asset belongs to another session.")
             now = time.time()
             if now - rec.last_accessed > self.ttl_seconds:
                 self._assets.pop(normalized_id, None)
@@ -271,13 +397,102 @@ class TempFileStore:
             rec.last_accessed = now
             return rec
 
-    def read_asset(self, asset_id: str) -> bytes:
-        """Read raw bytes for an active, unexpired asset UUID."""
-        rec = self.get_asset_record(asset_id)
+    def read_asset(self, asset_id: str, *, session_id: str | None = None) -> bytes:
+        """Read raw bytes for an active, unexpired asset ID."""
+        rec = self.get_asset_record(asset_id, session_id=session_id)
         try:
             return rec.path.read_bytes()
         except FileNotFoundError as exc:
             raise FileNotFoundInStoreError("Asset is no longer available.") from exc
+
+    def save_image(
+        self,
+        image_bytes: bytes,
+        *,
+        ext: str,
+        mime_type: str,
+        width: int,
+        height: int,
+        mode: str = "RGB",
+        has_alpha: bool = False,
+        parent_id: str | None = None,
+        op: str | None = None,
+        owner_session_id: str = "default",
+        no_expire: bool = False,
+        extra: dict[str, Any] | None = None,
+    ) -> ImageRecord:
+        """Persist validated image bytes under a UUID filename with unguessable token ID."""
+        disk_uuid = str(uuid.uuid4())
+        image_id = f"{disk_uuid}.{secrets.token_urlsafe(16)}"
+        safe_ext = "".join(ch for ch in ext.lower() if ch.isalnum()) or "png"
+        target_path = self.base_dir / f"{disk_uuid}.img.{safe_ext}"
+        tmp_path = self.base_dir / f".{disk_uuid}.img.tmp"
+        now = time.time()
+
+        tmp_path.write_bytes(image_bytes)
+        tmp_path.replace(target_path)
+
+        record = ImageRecord(
+            image_id=image_id,
+            path=target_path,
+            ext=safe_ext,
+            mime_type=mime_type,
+            width=width,
+            height=height,
+            size_bytes=len(image_bytes),
+            mode=mode,
+            has_alpha=has_alpha,
+            created_at=now,
+            last_accessed=now,
+            parent_id=parent_id,
+            op=op,
+            owner_session_id=owner_session_id,
+            no_expire=no_expire,
+            extra=dict(extra) if extra else {},
+        )
+        with self._lock:
+            self._images[image_id] = record
+        return record
+
+    def delete_image(self, image_id: str, *, session_id: str | None = None) -> bool:
+        """Delete an image version from memory and disk while enforcing session ownership."""
+        normalized_id = validate_uuid(image_id)
+        with self._lock:
+            rec = self._images.get(normalized_id)
+            if rec is None:
+                return False
+            if session_id is not None and rec.owner_session_id != session_id:
+                raise AccessDeniedError("Access denied: image belongs to another session.")
+            return self._delete_image_unlocked(normalized_id)
+
+    def get_image_record(self, image_id: str, *, session_id: str | None = None) -> ImageRecord:
+        """Retrieve metadata for an active, unexpired image ID while enforcing session ownership."""
+        normalized_id = validate_uuid(image_id)
+        with self._lock:
+            record = self._images.get(normalized_id)
+            if record is None:
+                raise FileNotFoundInStoreError("Session expired or image not found, please upload again.")
+            if session_id is not None and record.owner_session_id != session_id:
+                raise AccessDeniedError("Access denied: image belongs to another session.")
+            now = time.time()
+            if not record.no_expire and (now - record.last_accessed > self.ttl_seconds):
+                self._delete_image_unlocked(normalized_id)
+                raise FileNotFoundInStoreError("Image has expired.")
+            if not record.path.exists():
+                self._images.pop(normalized_id, None)
+                raise FileNotFoundInStoreError("Image is no longer available.")
+            record.last_accessed = now
+            return record
+
+    def read_image_bytes(self, image_id: str, *, session_id: str | None = None) -> bytes:
+        """Read raw image bytes for an active image ID owned by `session_id`."""
+        record = self.get_image_record(image_id, session_id=session_id)
+        try:
+            return record.path.read_bytes()
+        except FileNotFoundError as exc:
+            with self._lock:
+                self._images.pop(record.image_id, None)
+            raise FileNotFoundInStoreError("Image is no longer available.") from exc
 
     def clear_all(self) -> None:
         """Remove all tracked and untracked files in base_dir."""
@@ -291,6 +506,8 @@ class TempFileStore:
                         rec.path.unlink()
                     except OSError:
                         pass
+            for iid in list(self._images.keys()):
+                self._delete_image_unlocked(iid)
             if self.base_dir.exists():
                 for entry in self.base_dir.iterdir():
                     try:

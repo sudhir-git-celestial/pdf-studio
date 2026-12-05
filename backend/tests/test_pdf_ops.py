@@ -264,6 +264,244 @@ def test_text_blocks_and_edit_text_block() -> None:
     assert "Edited Block Header" in page1_text
 
 
+def test_edit_text_and_search_replace_never_overlap() -> None:
+    # 1. Vertical block edit pushes lower neighbor down cleanly rather than overlapping
+    doc = fitz.open()
+    p = doc.new_page(width=595, height=842)
+    p.insert_text((72, 100), "Heading Line", fontsize=14, fontname="helv")
+    p.insert_text((72, 122), "Following Paragraph Line", fontsize=12, fontname="helv")
+    stacked_pdf = doc.tobytes()
+    doc.close()
+
+    blocks = get_text_blocks(stacked_pdf, page=1)
+    heading_blk = next(b for b in blocks if "Heading Line" in b["text"])
+
+    edited = edit_text_block(
+        stacked_pdf,
+        page=1,
+        box=heading_blk["bbox"],
+        new_text="Line One Expanded\nLine Two Expanded\nLine Three Expanded",
+        size=14,
+    )
+    with fitz.open(stream=edited, filetype="pdf") as out_doc:
+        page_out = out_doc[0]
+        full = page_out.get_text("text")
+        assert "Line One Expanded" in full
+        assert "Line Three Expanded" in full
+        assert "Following Paragraph Line" in full
+
+        line_rects = []
+        for b in page_out.get_text("dict").get("blocks", []):
+            if b.get("type") == 0:
+                for ln in b.get("lines", []):
+                    txt = "".join(s.get("text", "") for s in ln.get("spans", [])).strip()
+                    if txt:
+                        line_rects.append((txt, fitz.Rect(ln["bbox"])))
+
+        three_r = next(r for t, r in line_rects if "Line Three" in t)
+        follow_r = next(r for t, r in line_rects if "Following Paragraph" in t)
+        assert not (three_r & follow_r).get_area() > 1.0
+        assert follow_r.y0 >= three_r.y1 - 1.0
+
+    # 2. Horizontal search & replace adjusts right-hand text on the same line without overlap
+    doc2 = fitz.open()
+    p2 = doc2.new_page(width=595, height=842)
+    p2.insert_text((72, 120), "ShortTag", fontsize=12, fontname="helv")
+    p2.insert_text((145, 120), "RightColumnText", fontsize=12, fontname="helv")
+    row_pdf = doc2.tobytes()
+    doc2.close()
+
+    replaced, count = search_and_replace_text(row_pdf, "ShortTag", "VeryLongExpandedTagName")
+    assert count == 1
+    with fitz.open(stream=replaced, filetype="pdf") as out2:
+        p2_out = out2[0]
+        rects = []
+        for b in p2_out.get_text("dict").get("blocks", []):
+            if b.get("type") == 0:
+                for ln in b.get("lines", []):
+                    for sp in ln.get("spans", []):
+                        if sp.get("text", "").strip():
+                            rects.append((sp["text"].strip(), fitz.Rect(sp["bbox"])))
+        left_r = next(r for t, r in rects if "VeryLongExpandedTagName" in t)
+        right_r = next(r for t, r in rects if "RightColumnText" in t)
+        inter = left_r & right_r
+        assert inter.is_empty or inter.get_area() < 1.0
+
+    # 3. Table cells stay separated and editing one cell keeps neighboring columns untouched
+    tbl_bytes = (FIXTURES_DIR / "table.pdf").read_bytes()
+    tbl_blocks = get_text_blocks(tbl_bytes, page=1)
+    item_blk = next(b for b in tbl_blocks if b["text"] == "Item")
+    qty_blk = next(b for b in tbl_blocks if b["text"] == "Qty")
+    assert item_blk["block_id"] != qty_blk["block_id"]
+
+    edited_tbl = edit_text_block(
+        tbl_bytes,
+        page=1,
+        box=item_blk["bbox"],
+        new_text="Product Name",
+        font="helv",
+        size=item_blk["size"],
+    )
+    with fitz.open(stream=edited_tbl, filetype="pdf") as out3:
+        tbl_spans = [
+            (sp["text"].strip(), fitz.Rect(sp["bbox"]))
+            for b in out3[0].get_text("dict").get("blocks", [])
+            if b.get("type") == 0
+            for ln in b.get("lines", [])
+            for sp in ln.get("spans", [])
+            if sp.get("text", "").strip()
+        ]
+        assert any("Product Name" in t for t, _ in tbl_spans)
+        qty_r = next(r for t, r in tbl_spans if t == "Qty")
+        nb_r = next(r for t, r in tbl_spans if "Notebook" in t)
+        amt_r = next(r for t, r in tbl_spans if "$10.00" in t)
+        assert abs(nb_r.y0 - amt_r.y0) < 2.0
+        assert qty_r.x0 > 250.0
+
+    # 3b. Two-column form: editing or search-replacing left column keeps right column pinned in place
+    doc_form = fitz.open()
+    pf = doc_form.new_page(width=612, height=792)
+    pf.insert_text((72, 140), "Customer: ALICE SMITH", fontsize=10, fontname="helv")
+    pf.insert_text((360, 140), "Invoice/Reg No.: 00190810075306", fontsize=10, fontname="helv")
+    form_pdf = doc_form.tobytes()
+    doc_form.close()
+
+    form_blocks = get_text_blocks(form_pdf, page=1)
+    cust_blk = next(b for b in form_blocks if "ALICE" in b["text"])
+    inv_blk = next(b for b in form_blocks if "00190810075306" in b["text"])
+    assert cust_blk["block_id"] != inv_blk["block_id"]
+
+    edited_form = edit_text_block(
+        form_pdf,
+        page=1,
+        box=cust_blk["bbox"],
+        new_text="Customer: BOBBY SMITH",
+        font="helv",
+        size=cust_blk["size"],
+    )
+    with fitz.open(stream=edited_form, filetype="pdf") as out_f1:
+        f_spans = [
+            (sp["text"].strip(), fitz.Rect(sp["bbox"]))
+            for b in out_f1[0].get_text("dict").get("blocks", [])
+            if b.get("type") == 0
+            for ln in b.get("lines", [])
+            for sp in ln.get("spans", [])
+            if sp.get("text", "").strip()
+        ]
+        bobby_r = next(r for t, r in f_spans if "BOBBY" in t)
+        inv_r = next(r for t, r in f_spans if "00190810075306" in t)
+        assert abs(bobby_r.y0 - inv_r.y0) < 3.0 and inv_r.x0 >= 358.0
+
+    rep_form, rep_cnt = search_and_replace_text(form_pdf, "ALICE", "ELENA")
+    assert rep_cnt == 1
+    with fitz.open(stream=rep_form, filetype="pdf") as out_f2:
+        f2_spans = [
+            (sp["text"].strip(), fitz.Rect(sp["bbox"]))
+            for b in out_f2[0].get_text("dict").get("blocks", [])
+            if b.get("type") == 0
+            for ln in b.get("lines", [])
+            for sp in ln.get("spans", [])
+            if sp.get("text", "").strip()
+        ]
+        elena_r = next(r for t, r in f2_spans if "ELENA" in t)
+        inv_r2 = next(r for t, r in f2_spans if "00190810075306" in t)
+        assert abs(elena_r.y0 - inv_r2.y0) < 3.0 and inv_r2.x0 >= 358.0
+
+    # 4. Mixed English + Hindi edit wraps cleanly before a separate right-hand column
+    doc4 = fitz.open()
+    p4 = doc4.new_page(width=595, height=842)
+    p4.insert_text((50, 100), "Left Item", fontsize=12, fontname="helv")
+    p4.insert_text((320, 102), "Right Column", fontsize=12, fontname="helv")
+    p4.insert_text((50, 118), "Below Item", fontsize=12, fontname="helv")
+    mix_pdf = doc4.tobytes()
+    doc4.close()
+    edited_mix = edit_text_block(
+        mix_pdf,
+        page=1,
+        box={"x": 50 / 595, "y": 86 / 842, "width": 80 / 595, "height": 20 / 842},
+        new_text="Left नाम बहुत लंबा mixed text हिंदी और English के साथ",
+        size=12,
+    )
+    with fitz.open(stream=edited_mix, filetype="pdf") as out4:
+        mix_spans = [
+            (sp["text"].strip(), fitz.Rect(sp["bbox"]))
+            for b in out4[0].get_text("dict").get("blocks", [])
+            if b.get("type") == 0
+            for ln in b.get("lines", [])
+            for sp in ln.get("spans", [])
+            if sp.get("text", "").strip()
+        ]
+        right_col_r = next(r for t, r in mix_spans if "Right Column" in t)
+        below_col_r = next(r for t, r in mix_spans if "Below Item" in t)
+        for txt_s, sp_r in mix_spans:
+            if txt_s in ("Right Column", "Below Item"):
+                continue
+            assert (sp_r & right_col_r).is_empty or (sp_r & right_col_r).get_area() < 1.0
+            assert (sp_r & below_col_r).is_empty or (sp_r & below_col_r).get_area() < 1.0
+
+    # 5. Adding words at the end of a line keeps them on that same line when horizontal margin is free
+    doc5 = fitz.open()
+    p5 = doc5.new_page(width=612, height=792)
+    p5.insert_text((90, 140), "This Service Agreement is made between Northwind Traders Ltd.,", fontsize=10, fontname="helv")
+    p5.insert_text(
+        (90, 180),
+        "1. Scope of Services. Provider shall deliver analytics and reporting services",
+        fontsize=10,
+        fontname="helv",
+    )
+    p5.insert_text((90, 194), "as described in Schedule A, beginning on the Effective Date.", fontsize=10, fontname="helv")
+    p5.insert_text((90, 212), "2. Term. This Agreement runs for twelve (12) months.", fontsize=10, fontname="helv")
+    agr_pdf = doc5.tobytes()
+    doc5.close()
+
+    agr_blocks = get_text_blocks(agr_pdf, page=1)
+    scope_blk = next(b for b in agr_blocks if "Scope of Services" in b["text"])
+    edited_agr = edit_text_block(
+        agr_pdf,
+        page=1,
+        box=scope_blk["bbox"],
+        new_text=(
+            "1. Scope of Services. Provider shall deliver analytics and reporting services\n"
+            "as described in Schedule A, beginning on the Effective Date and Time."
+        ),
+        font="helv",
+        size=scope_blk["size"],
+        color=scope_blk["color"],
+    )
+    with fitz.open(stream=edited_agr, filetype="pdf") as out5:
+        lines5 = [
+            "".join(sp.get("text", "") for sp in ln.get("spans", [])).strip()
+            for b in out5[0].get_text("dict").get("blocks", [])
+            if b.get("type") == 0
+            for ln in b.get("lines", [])
+        ]
+        assert any("beginning on the Effective Date and Time." in ln for ln in lines5)
+        assert any("2. Term." in ln for ln in lines5)
+
+    # 6. Moving an edited text block to a new target_box clears the original spot and renders cleanly at target
+    moved_agr = edit_text_block(
+        agr_pdf,
+        page=1,
+        box=scope_blk["bbox"],
+        target_box={"x": 0.15, "y": 0.55, "width": 0.70, "height": 0.10},
+        new_text="Moved Scope Clause",
+        font="helv",
+        size=12,
+    )
+    with fitz.open(stream=moved_agr, filetype="pdf") as out6:
+        moved_spans = [
+            (sp["text"].strip(), fitz.Rect(sp["bbox"]))
+            for b in out6[0].get_text("dict").get("blocks", [])
+            if b.get("type") == 0
+            for ln in b.get("lines", [])
+            for sp in ln.get("spans", [])
+            if sp.get("text", "").strip()
+        ]
+        assert not any("Scope of Services" in t for t, _ in moved_spans)
+        moved_r = next(r for t, r in moved_spans if "Moved Scope Clause" in t)
+        assert moved_r.y0 > out6[0].rect.height * 0.50
+
+
 def test_add_textbox_latin_hindi_and_mixed() -> None:
     src = _make_text_pdf(["Base page"])
     # Pure Hindi (triggers Noto Sans Devanagari fallback automatically)

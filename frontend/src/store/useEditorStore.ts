@@ -1,12 +1,19 @@
 import { create } from 'zustand';
 import type {
+  ChatMessageItem,
+  ChatToolProposal,
   CropBox,
   FileVersion,
   ImagePlacementDraft,
+  ImageToolsTabId,
+  ImageVersion,
   NormalizedRect,
+  PhotoStudioTabId,
   TextBlockItem,
+  TextOverlayPreviewDraft,
   ToastState,
   ToolTabId,
+  WorkspaceMode,
   ZoomMode,
 } from '../types';
 
@@ -25,6 +32,10 @@ function loadInitialTheme(): 'light' | 'dark' {
 interface EditorState {
   history: FileVersion[];
   historyIndex: number;
+  workspaceMode: WorkspaceMode;
+  imageToolsTab: ImageToolsTabId;
+  photoStudioTab: PhotoStudioTabId;
+  pendingStudioImage: ImageVersion | null;
   originalFileName: string | null;
   activeTab: ToolTabId;
   selectedPage: number;
@@ -38,14 +49,18 @@ interface EditorState {
   activeMatchGlobalIndex: number;
   commandPaletteOpen: boolean;
   helpOpen: boolean;
+  helpTab: 'guide' | 'shortcuts' | 'privacy';
   mobileSheetOpen: boolean;
   mobileThumbnailsOpen: boolean;
   cropMode: boolean;
   cropBox: CropBox;
   clickToEditActive: boolean;
   selectedTextBlock: TextBlockItem | null;
+  selectedBlockTargetBox: NormalizedRect | null;
+  selectedBlockPreview: TextOverlayPreviewDraft | null;
   textboxPlacementMode: boolean;
   textboxBox: NormalizedRect;
+  textboxDraft: TextOverlayPreviewDraft | null;
   imageDraft: ImagePlacementDraft | null;
   inkDrawMode: boolean;
   inkStrokes: Array<Array<[number, number]>>;
@@ -59,6 +74,10 @@ interface EditorState {
   undo: () => void;
   redo: () => void;
   resetDocument: () => void;
+  setWorkspaceMode: (mode: WorkspaceMode) => void;
+  setImageToolsTab: (tab: ImageToolsTabId) => void;
+  setPhotoStudioTab: (tab: PhotoStudioTabId) => void;
+  setPendingStudioImage: (img: ImageVersion | null) => void;
   setActiveTab: (tab: ToolTabId) => void;
   setSelectedPage: (page: number) => void;
   togglePageSelection: (page: number) => void;
@@ -71,15 +90,18 @@ interface EditorState {
   setSearchOpen: (open: boolean) => void;
   setActiveMatchGlobalIndex: (idx: number) => void;
   setCommandPaletteOpen: (open: boolean) => void;
-  setHelpOpen: (open: boolean) => void;
+  setHelpOpen: (open: boolean, tab?: 'guide' | 'shortcuts' | 'privacy') => void;
   setMobileSheetOpen: (open: boolean) => void;
   setMobileThumbnailsOpen: (open: boolean) => void;
   setCropMode: (enabled: boolean) => void;
   setCropBox: (box: CropBox) => void;
   setClickToEditActive: (enabled: boolean) => void;
   setSelectedTextBlock: (block: TextBlockItem | null) => void;
+  setSelectedBlockTargetBox: (box: NormalizedRect | null) => void;
+  setSelectedBlockPreview: (preview: TextOverlayPreviewDraft | null) => void;
   setTextboxPlacementMode: (enabled: boolean) => void;
   setTextboxBox: (box: NormalizedRect) => void;
+  setTextboxDraft: (draft: TextOverlayPreviewDraft | null) => void;
   setImageDraft: (draft: ImagePlacementDraft | null) => void;
   setInkDrawMode: (enabled: boolean) => void;
   addInkStroke: (stroke: Array<[number, number]>) => void;
@@ -89,11 +111,26 @@ interface EditorState {
   setUploadProgress: (pct: number | null) => void;
   showToast: (message: string, severity?: ToastState['severity']) => void;
   clearToast: () => void;
+  chatOpen: boolean;
+  chatMessages: ChatMessageItem[];
+  chatDraftQuestion: string | null;
+  chatConsentAcked: boolean;
+  setChatOpen: (open: boolean) => void;
+  setChatDraftQuestion: (question: string | null) => void;
+  addChatMessage: (msg: ChatMessageItem) => void;
+  updateChatMessage: (id: string, patch: Partial<ChatMessageItem>) => void;
+  updateToolProposalStatus: (messageId: string, status: ChatToolProposal['status']) => void;
+  clearChatMessages: () => void;
+  ackChatConsent: () => void;
 }
 
 export const useEditorStore = create<EditorState>((set) => ({
   history: [],
   historyIndex: -1,
+  workspaceMode: 'pdf',
+  imageToolsTab: 'compress',
+  photoStudioTab: 'enhance',
+  pendingStudioImage: null,
   originalFileName: null,
   activeTab: 'view',
   selectedPage: 1,
@@ -107,14 +144,18 @@ export const useEditorStore = create<EditorState>((set) => ({
   activeMatchGlobalIndex: 0,
   commandPaletteOpen: false,
   helpOpen: false,
+  helpTab: 'guide',
   mobileSheetOpen: false,
   mobileThumbnailsOpen: false,
   cropMode: false,
   cropBox: { x: 0.08, y: 0.08, width: 0.84, height: 0.84 },
   clickToEditActive: false,
   selectedTextBlock: null,
+  selectedBlockTargetBox: null,
+  selectedBlockPreview: null,
   textboxPlacementMode: false,
   textboxBox: { x: 0.12, y: 0.18, width: 0.55, height: 0.14 },
+  textboxDraft: null,
   imageDraft: null,
   inkDrawMode: false,
   inkStrokes: [],
@@ -122,11 +163,19 @@ export const useEditorStore = create<EditorState>((set) => ({
   busyMessage: null,
   uploadProgress: null,
   toast: null,
+  chatOpen: false,
+  chatMessages: [],
+  chatDraftQuestion: null,
+  chatConsentAcked: false,
 
   loadInitialVersion: (version, fileName) =>
     set({
       history: [version],
       historyIndex: 0,
+      workspaceMode: 'pdf',
+  imageToolsTab: 'compress',
+  photoStudioTab: 'enhance',
+  pendingStudioImage: null,
       originalFileName: fileName || 'document.pdf',
       activeTab: 'view',
       selectedPage: 1,
@@ -137,6 +186,7 @@ export const useEditorStore = create<EditorState>((set) => ({
       cropMode: false,
       suggestionDismissed: false,
       uploadProgress: null,
+      chatMessages: [],
     }),
 
   pushVersion: (version) =>
@@ -152,6 +202,8 @@ export const useEditorStore = create<EditorState>((set) => ({
         selectedPages: clampedSelection.length > 0 ? clampedSelection : [Math.max(1, clampedPage)],
         cropMode: false,
         selectedTextBlock: null,
+        selectedBlockTargetBox: null,
+        selectedBlockPreview: null,
         imageDraft: null,
         textboxPlacementMode: false,
         inkDrawMode: false,
@@ -171,6 +223,8 @@ export const useEditorStore = create<EditorState>((set) => ({
         selectedPages: [Math.max(1, clampedPage)],
         cropMode: false,
         selectedTextBlock: null,
+        selectedBlockTargetBox: null,
+        selectedBlockPreview: null,
         imageDraft: null,
         textboxPlacementMode: false,
         inkDrawMode: false,
@@ -190,6 +244,8 @@ export const useEditorStore = create<EditorState>((set) => ({
         selectedPages: [Math.max(1, clampedPage)],
         cropMode: false,
         selectedTextBlock: null,
+        selectedBlockTargetBox: null,
+        selectedBlockPreview: null,
         imageDraft: null,
         textboxPlacementMode: false,
         inkDrawMode: false,
@@ -202,27 +258,43 @@ export const useEditorStore = create<EditorState>((set) => ({
       history: [],
       historyIndex: -1,
       originalFileName: null,
+      activeTab: 'view',
       selectedPage: 1,
       selectedPages: [1],
       searchQuery: '',
       searchOpen: false,
+      activeMatchGlobalIndex: 0,
       cropMode: false,
       clickToEditActive: false,
       selectedTextBlock: null,
+      selectedBlockTargetBox: null,
+      selectedBlockPreview: null,
       textboxPlacementMode: false,
+      textboxDraft: null,
       imageDraft: null,
       inkDrawMode: false,
       inkStrokes: [],
+      suggestionDismissed: false,
+      busyMessage: null,
+      uploadProgress: null,
       mobileSheetOpen: false,
       mobileThumbnailsOpen: false,
+      chatOpen: false,
+      chatMessages: [],
+      chatDraftQuestion: null,
     }),
 
+  setWorkspaceMode: (workspaceMode) => set({ workspaceMode }),
+  setImageToolsTab: (imageToolsTab) => set({ imageToolsTab }),
+  setPhotoStudioTab: (photoStudioTab) => set({ photoStudioTab }),
+  setPendingStudioImage: (pendingStudioImage) => set({ pendingStudioImage }),
   setActiveTab: (activeTab) =>
     set((state) => ({
       activeTab,
       cropMode: activeTab === 'pages' ? state.cropMode : false,
       clickToEditActive: activeTab === 'text' ? state.clickToEditActive : false,
       textboxPlacementMode: activeTab === 'text' ? state.textboxPlacementMode : false,
+      ...(activeTab === 'text' ? {} : { selectedBlockTargetBox: null, selectedBlockPreview: null }),
       imageDraft: activeTab === 'images' ? state.imageDraft : null,
       inkDrawMode: activeTab === 'annotate' ? state.inkDrawMode : false,
     })),
@@ -270,15 +342,24 @@ export const useEditorStore = create<EditorState>((set) => ({
   setSearchOpen: (searchOpen) => set({ searchOpen }),
   setActiveMatchGlobalIndex: (activeMatchGlobalIndex) => set({ activeMatchGlobalIndex }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
-  setHelpOpen: (helpOpen) => set({ helpOpen }),
+  setHelpOpen: (helpOpen, tab) =>
+    set((state) => ({ helpOpen, helpTab: tab ?? state.helpTab })),
   setMobileSheetOpen: (mobileSheetOpen) => set({ mobileSheetOpen }),
   setMobileThumbnailsOpen: (mobileThumbnailsOpen) => set({ mobileThumbnailsOpen }),
   setCropMode: (cropMode) => set({ cropMode }),
   setCropBox: (cropBox) => set({ cropBox }),
-  setClickToEditActive: (clickToEditActive) => set({ clickToEditActive }),
-  setSelectedTextBlock: (selectedTextBlock) => set({ selectedTextBlock }),
-  setTextboxPlacementMode: (textboxPlacementMode) => set({ textboxPlacementMode }),
-  setTextboxBox: (textboxBox) => set({ textboxBox }),
+      setClickToEditActive: (clickToEditActive) => set({ clickToEditActive }),
+      setSelectedTextBlock: (selectedTextBlock) =>
+        set({
+          selectedTextBlock,
+          selectedBlockTargetBox: selectedTextBlock ? { ...selectedTextBlock.bbox } : null,
+          selectedBlockPreview: null,
+        }),
+      setSelectedBlockTargetBox: (selectedBlockTargetBox) => set({ selectedBlockTargetBox }),
+      setSelectedBlockPreview: (selectedBlockPreview) => set({ selectedBlockPreview }),
+      setTextboxPlacementMode: (textboxPlacementMode) => set({ textboxPlacementMode }),
+      setTextboxBox: (textboxBox) => set({ textboxBox }),
+      setTextboxDraft: (textboxDraft) => set({ textboxDraft }),
   setImageDraft: (imageDraft) => set({ imageDraft }),
   setInkDrawMode: (inkDrawMode) => set({ inkDrawMode }),
   addInkStroke: (stroke) =>
@@ -290,4 +371,22 @@ export const useEditorStore = create<EditorState>((set) => ({
   showToast: (message, severity = 'info') =>
     set({ toast: { id: Date.now(), message, severity } }),
   clearToast: () => set({ toast: null }),
+  setChatOpen: (chatOpen) => set({ chatOpen }),
+  setChatDraftQuestion: (chatDraftQuestion) => set({ chatDraftQuestion }),
+  addChatMessage: (msg) =>
+    set((state) => ({ chatMessages: [...state.chatMessages, msg] })),
+  updateChatMessage: (id, patch) =>
+    set((state) => ({
+      chatMessages: state.chatMessages.map((m) => (m.id === id ? { ...m, ...patch } : m)),
+    })),
+  updateToolProposalStatus: (messageId, status) =>
+    set((state) => ({
+      chatMessages: state.chatMessages.map((m) =>
+        m.id === messageId && m.toolProposal
+          ? { ...m, toolProposal: { ...m.toolProposal, status } }
+          : m,
+      ),
+    })),
+  clearChatMessages: () => set({ chatMessages: [] }),
+  ackChatConsent: () => set({ chatConsentAcked: true }),
 }));

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import concurrent.futures
 import logging
+import multiprocessing
 import os
+import resource
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -18,10 +21,12 @@ from typing import Any
 import pymupdf as fitz
 
 from services.pdf_ops import (
+    MAX_RENDER_PIXELS,
     PdfOperationError,
     inspect_pdf_safe,
     parse_page_ranges,
 )
+from services.security import AccessDeniedError, ConcurrencyTracker
 from services.store import TempFileStore
 
 logger = logging.getLogger("pdf_studio.ocr")
@@ -141,6 +146,7 @@ class OcrJob:
     extracted_text: str | None = None
     error: str | None = None
     created_at: float = 0.0
+    owner_session_id: str = "default"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -161,13 +167,39 @@ class OcrJob:
         }
 
 
-def _ocr_single_page_pdf_bytes(
-    pix: fitz.Pixmap,
+def _ocr_single_page_worker(
+    pdf_bytes: bytes,
+    page_idx: int,
+    dpi: int,
     language: str,
+    output_mode: str,
+    binary: str,
     tessdata: str | None,
-) -> bytes:
-    """Run PyMuPDF Tesseract pdfocr_tobytes on a page Pixmap."""
-    return bytes(pix.pdfocr_tobytes(compress=True, language=language, tessdata=tessdata))
+    timeout_seconds: float,
+    max_render_pixels: int,
+) -> bytes | str:
+    """Isolated worker-process OCR task with memory cap and pixel guard."""
+    if sys.platform.startswith("linux"):
+        try:
+            mem_cap = 1024 * 1024 * 1024  # 1 GB virtual memory guard inside worker
+            resource.setrlimit(resource.RLIMIT_AS, (mem_cap, mem_cap))
+        except (OSError, ValueError):
+            pass
+
+    scale = dpi / 72.0
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as src_doc:
+        page_obj = src_doc[page_idx]
+        est_pixels = (page_obj.rect.width * scale) * (page_obj.rect.height * scale)
+        if est_pixels > max_render_pixels:
+            raise PdfOperationError(
+                f"Page {page_idx + 1} exceeds OCR pixel limit ({max_render_pixels}).",
+                code="RENDER_BOMB_BLOCKED",
+            )
+        pix = page_obj.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False)
+
+    if output_mode == "searchable_pdf":
+        return bytes(pix.pdfocr_tobytes(compress=True, language=language, tessdata=tessdata))
+    return _ocr_single_page_text(pix, binary, language, tessdata, timeout_seconds)
 
 
 def _ocr_single_page_text(
@@ -215,8 +247,10 @@ class OcrJobManager:
         output_mode: str = "searchable_pdf",
         dpi: int = 250,
         page_range: str | None = None,
+        session_id: str | None = None,
+        concurrency: ConcurrencyTracker | None = None,
     ) -> OcrJob:
-        """Validate OCR parameters and launch a background thread job."""
+        """Validate OCR parameters and launch a background worker job."""
         lang = language.strip().lower()
         if lang not in ALLOWED_OCR_LANGUAGES:
             raise PdfOperationError(
@@ -240,7 +274,7 @@ class OcrJobManager:
                 code="TESSERACT_UNAVAILABLE",
             )
 
-        pdf_bytes = store.read_bytes(file_id)
+        pdf_bytes = store.read_bytes(file_id, session_id=session_id)
         with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
             target_pages = (
                 parse_page_ranges(page_range, doc.page_count)
@@ -254,6 +288,10 @@ class OcrJobManager:
                 code="OCR_PAGE_LIMIT_EXCEEDED",
             )
 
+        owner_sid = session_id or "default"
+        if concurrency is not None:
+            concurrency.acquire(owner_sid)
+
         job_id = str(uuid.uuid4())
         job = OcrJob(
             job_id=job_id,
@@ -263,23 +301,26 @@ class OcrJobManager:
             dpi=dpi,
             total_pages=len(target_pages),
             created_at=time.time(),
+            owner_session_id=owner_sid,
         )
         with self._lock:
             self._jobs[job_id] = job
 
         worker = threading.Thread(
             target=self._run_job,
-            args=(job, store, pdf_bytes, target_pages, binary, tessdata),
+            args=(job, store, pdf_bytes, target_pages, binary, tessdata, concurrency),
             daemon=True,
         )
         worker.start()
         return job
 
-    def get_job(self, job_id: str) -> OcrJob:
+    def get_job(self, job_id: str, *, session_id: str | None = None) -> OcrJob:
         with self._lock:
             job = self._jobs.get(job_id)
             if not job:
                 raise PdfOperationError("OCR job not found.", code="OCR_JOB_NOT_FOUND")
+            if session_id is not None and job.owner_session_id != session_id:
+                raise AccessDeniedError("Access denied: OCR job belongs to another session.")
             return job
 
     def _run_job(
@@ -290,7 +331,10 @@ class OcrJobManager:
         target_pages: list[int],
         binary: str,
         tessdata: str | None,
+        concurrency: ConcurrencyTracker | None = None,
     ) -> None:
+        mp_ctx = multiprocessing.get_context("spawn")
+        pool = concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=mp_ctx)
         try:
             with fitz.open(stream=pdf_bytes, filetype="pdf") as src_doc:
                 if job.output_mode == "searchable_pdf":
@@ -302,20 +346,24 @@ class OcrJobManager:
                             out_doc.insert_pdf(src_doc, from_page=idx, to_page=idx)
                             continue
 
-                        pix = src_doc[idx].get_pixmap(dpi=job.dpi, colorspace=fitz.csRGB, alpha=False)
-                        with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                            fut = pool.submit(
-                                _ocr_single_page_pdf_bytes,
-                                pix,
-                                job.language,
-                                tessdata,
-                            )
-                            try:
-                                ocr_page_bytes = fut.result(timeout=self.page_timeout_seconds)
-                            except concurrent.futures.TimeoutError as exc:
-                                raise TimeoutError(
-                                    f"OCR timed out on page {pno} after {self.page_timeout_seconds}s."
-                                ) from exc
+                        fut = pool.submit(
+                            _ocr_single_page_worker,
+                            pdf_bytes,
+                            idx,
+                            job.dpi,
+                            job.language,
+                            "searchable_pdf",
+                            binary,
+                            tessdata,
+                            self.page_timeout_seconds,
+                            MAX_RENDER_PIXELS,
+                        )
+                        try:
+                            ocr_page_bytes = fut.result(timeout=self.page_timeout_seconds)
+                        except concurrent.futures.TimeoutError as exc:
+                            raise TimeoutError(
+                                f"OCR timed out on page {pno} after {self.page_timeout_seconds}s."
+                            ) from exc
 
                         with fitz.open(stream=ocr_page_bytes, filetype="pdf") as ocr_page_doc:
                             out_doc.insert_pdf(ocr_page_doc)
@@ -338,6 +386,7 @@ class OcrJobManager:
                         is_encrypted=meta["is_encrypted"],
                         parent_id=job.file_id,
                         op="ocr",
+                        owner_session_id=job.owner_session_id,
                     )
                     with self._lock:
                         job.result_file_id = rec.file_id
@@ -347,16 +396,21 @@ class OcrJobManager:
                 else:
                     text_chunks: list[str] = []
                     for pno in target_pages:
-                        pix = src_doc[pno - 1].get_pixmap(dpi=job.dpi, colorspace=fitz.csRGB, alpha=False)
+                        fut = pool.submit(
+                            _ocr_single_page_worker,
+                            pdf_bytes,
+                            pno - 1,
+                            job.dpi,
+                            job.language,
+                            "text_only",
+                            binary,
+                            tessdata,
+                            self.page_timeout_seconds,
+                            MAX_RENDER_PIXELS,
+                        )
                         try:
-                            page_text = _ocr_single_page_text(
-                                pix,
-                                binary,
-                                job.language,
-                                tessdata,
-                                self.page_timeout_seconds,
-                            )
-                        except subprocess.TimeoutExpired as exc:
+                            page_text = str(fut.result(timeout=self.page_timeout_seconds))
+                        except concurrent.futures.TimeoutError as exc:
                             raise TimeoutError(
                                 f"OCR timed out on page {pno} after {self.page_timeout_seconds}s."
                             ) from exc
@@ -372,7 +426,192 @@ class OcrJobManager:
                         job.status = "completed"
                         job.progress_percent = 100
         except Exception as exc:
-            logger.warning("OCR job %s failed: %s", job.job_id, exc)
+            logger.warning("OCR job %s failed: %s", job.job_id, type(exc).__name__)
             with self._lock:
                 job.status = "failed"
                 job.error = str(exc)
+        finally:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            if concurrency is not None:
+                concurrency.release(job.owner_session_id)
+
+
+def _ocr_image_tsv_worker(
+    png_bytes: bytes,
+    language: str,
+    binary: str,
+    tessdata: str | None,
+    timeout_seconds: float,
+) -> dict[str, Any]:
+    """Isolated worker-process Tesseract TSV OCR for uploaded raster images."""
+    if sys.platform.startswith("linux"):
+        try:
+            mem_cap = 1024 * 1024 * 1024
+            resource.setrlimit(resource.RLIMIT_AS, (mem_cap, mem_cap))
+        except (OSError, ValueError):
+            pass
+
+    env = os.environ.copy()
+    if tessdata:
+        env["TESSDATA_PREFIX"] = tessdata
+
+    with tempfile.NamedTemporaryFile(suffix=".png") as tmp_png:
+        tmp_png.write(png_bytes)
+        tmp_png.flush()
+        proc = subprocess.run(
+            [binary, tmp_png.name, "stdout", "-l", language, "--psm", "6", "tsv"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+            env=env,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or "Tesseract OCR failed.").strip()
+            raise PdfOperationError(err_msg, code="OCR_FAILED")
+        return _parse_tesseract_tsv(proc.stdout or "")
+
+
+def _parse_tesseract_tsv(tsv_output: str) -> dict[str, Any]:
+    """Group Tesseract TSV word rows into clean phrase/line bounding boxes."""
+    lines_raw = tsv_output.splitlines()
+    if len(lines_raw) < 2:
+        return {"boxes": [], "full_text": ""}
+
+    header = lines_raw[0].split("\t")
+    col = {name: idx for idx, name in enumerate(header)}
+    required = ("level", "block_num", "par_num", "line_num", "left", "top", "width", "height", "conf", "text")
+    if not all(k in col for k in required):
+        return {"boxes": [], "full_text": ""}
+
+    grouped_words: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for row_line in lines_raw[1:]:
+        parts = row_line.split("\t")
+        if len(parts) <= col["text"]:
+            continue
+        text = parts[col["text"]].strip()
+        if not text:
+            continue
+        try:
+            left = int(parts[col["left"]])
+            top = int(parts[col["top"]])
+            width = int(parts[col["width"]])
+            height = int(parts[col["height"]])
+            conf = float(parts[col["conf"]])
+        except ValueError:
+            continue
+        if width <= 0 or height <= 0 or conf < 15:
+            continue
+        key = (
+            parts[col["block_num"]],
+            parts[col["par_num"]],
+            parts[col["line_num"]],
+        )
+        grouped_words.setdefault(key, []).append(
+            {
+                "text": text,
+                "x": left,
+                "y": top,
+                "width": width,
+                "height": height,
+                "conf": conf,
+            }
+        )
+
+    boxes: list[dict[str, Any]] = []
+    full_lines: list[str] = []
+    idx_counter = 1
+    for words in grouped_words.values():
+        words.sort(key=lambda w: w["x"])
+        segments: list[list[dict[str, Any]]] = []
+        current_seg: list[dict[str, Any]] = []
+        for word in words:
+            if not current_seg:
+                current_seg.append(word)
+                continue
+            prev = current_seg[-1]
+            prev_right = prev["x"] + prev["width"]
+            gap = word["x"] - prev_right
+            max_gap = max(24.0, max(prev["height"], word["height"]) * 1.8)
+            if gap > max_gap:
+                segments.append(current_seg)
+                current_seg = [word]
+            else:
+                current_seg.append(word)
+        if current_seg:
+            segments.append(current_seg)
+
+        line_texts: list[str] = []
+        for seg in segments:
+            seg_text = " ".join(w["text"] for w in seg).strip()
+            if not seg_text:
+                continue
+            x0 = min(w["x"] for w in seg)
+            y0 = min(w["y"] for w in seg)
+            x1 = max(w["x"] + w["width"] for w in seg)
+            y1 = max(w["y"] + w["height"] for w in seg)
+            avg_conf = sum(w["conf"] for w in seg) / len(seg)
+            boxes.append(
+                {
+                    "box_id": f"imgbox_{idx_counter}",
+                    "text": seg_text,
+                    "x": x0,
+                    "y": y0,
+                    "width": max(1, x1 - x0),
+                    "height": max(1, y1 - y0),
+                    "confidence": round(avg_conf, 1),
+                }
+            )
+            line_texts.append(seg_text)
+            idx_counter += 1
+        if line_texts:
+            full_lines.append(" ".join(line_texts))
+
+    return {"boxes": boxes, "full_text": "\n".join(full_lines)}
+
+
+def run_image_ocr_tsv(
+    png_bytes: bytes,
+    *,
+    language: str = "eng+hin",
+    timeout_seconds: float = 25.0,
+) -> dict[str, Any]:
+    """Run isolated Tesseract TSV OCR on PNG image bytes and return line boxes + text."""
+    lang_clean = language.strip().lower()
+    if lang_clean not in ALLOWED_OCR_LANGUAGES:
+        raise PdfOperationError(
+            "OCR language must be 'eng', 'hin', or 'eng+hin'.",
+            code="INVALID_OCR_LANGUAGE",
+        )
+    binary = find_tesseract_binary()
+    if not binary:
+        raise PdfOperationError(
+            "Tesseract OCR is not installed on this server.",
+            code="OCR_UNAVAILABLE",
+        )
+    tessdata = find_tessdata_dir()
+    ctx = multiprocessing.get_context("spawn")
+    pool = concurrent.futures.ProcessPoolExecutor(max_workers=1, mp_context=ctx)
+    try:
+        fut = pool.submit(
+            _ocr_image_tsv_worker,
+            png_bytes,
+            lang_clean,
+            binary,
+            tessdata,
+            timeout_seconds,
+        )
+        try:
+            return fut.result(timeout=timeout_seconds)
+        except concurrent.futures.TimeoutError as exc:
+            raise PdfOperationError(
+                f"Image OCR timed out after {int(timeout_seconds)}s.",
+                code="OCR_TIMEOUT",
+            ) from exc
+    finally:
+        try:
+            pool.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass

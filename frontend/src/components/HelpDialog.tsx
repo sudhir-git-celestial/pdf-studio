@@ -22,8 +22,8 @@ import { useEditorStore } from '../store/useEditorStore';
 
 export function HelpDialog() {
   const open = useEditorStore((s) => s.helpOpen);
+  const tab = useEditorStore((s) => s.helpTab);
   const setOpen = useEditorStore((s) => s.setHelpOpen);
-  const [tab, setTab] = useState<'guide' | 'shortcuts'>('guide');
   const [query, setQuery] = useState('');
 
   const filteredGuide = useMemo(() => {
@@ -52,11 +52,14 @@ export function HelpDialog() {
 
       <Tabs
         value={tab}
-        onChange={(_, val: 'guide' | 'shortcuts') => setTab(val)}
+        onChange={(_, val: 'guide' | 'shortcuts' | 'privacy') => setOpen(true, val)}
+        variant="scrollable"
+        scrollButtons="auto"
         sx={{ px: 3, borderBottom: 1, borderColor: 'divider' }}
       >
         <Tab label="Feature Guide" value="guide" data-testid="help-tab-guide" />
         <Tab label="Shortcuts & Limits" value="shortcuts" data-testid="help-tab-shortcuts" />
+        <Tab label="Privacy & Terms" value="privacy" data-testid="help-tab-privacy" />
       </Tabs>
 
       <DialogContent dividers sx={{ minHeight: 360 }}>
@@ -114,7 +117,7 @@ export function HelpDialog() {
               </Stack>
             )}
           </Stack>
-        ) : (
+        ) : tab === 'shortcuts' ? (
           <Stack spacing={2}>
             <Box>
               <Typography variant="subtitle2" fontWeight={700} gutterBottom>
@@ -136,9 +139,10 @@ export function HelpDialog() {
                 Privacy &amp; File Limits
               </Typography>
               <Typography variant="body2" color="text.secondary">
-                Maximum upload size is 15 MB. Uploaded PDFs, XPS, EPUB, CBZ, and image files are
-                stored with anonymous UUIDs in temporary storage and automatically deleted after 30
-                minutes. File contents are never logged.
+                Maximum PDF upload size is 15 MB (max 300 pages). Image Editor uploads (JPG, PNG,
+                WebP) are capped at 5 MB and 4000 px per side. All uploaded files are stored with
+                anonymous UUIDs in temporary storage and automatically deleted after 30 minutes.
+                File contents are never logged.
               </Typography>
             </Box>
 
@@ -152,6 +156,53 @@ export function HelpDialog() {
                 • Word-style cross-page paragraph reflow
                 <br />• PKI / certificate digital signatures
                 <br />• Direct text editing in scanned PDFs without running OCR first
+              </Typography>
+            </Box>
+          </Stack>
+        ) : (
+          <Stack spacing={2} data-testid="privacy-panel">
+            <Box>
+              <Typography variant="subtitle2" fontWeight={700} gutterBottom>
+                What We Store &amp; Retention
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                Uploaded documents and edited versions are saved in an isolated temporary directory
+                using unguessable UUID + random token filenames, bound exclusively to your anonymous
+                session cookie (`pdf_studio_session`, HttpOnly, SameSite=Lax) and CSRF cookie. All
+                files automatically purge <strong>30 minutes</strong> after last access — or
+                immediately when you click <strong>Delete Now</strong>.
+              </Typography>
+            </Box>
+
+            <Divider />
+
+            <Box>
+              <Typography variant="subtitle2" fontWeight={700} gutterBottom>
+                Google Gemini &amp; Passwords
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                • Document text is sent to Google Gemini <strong>only</strong> when you explicitly
+                click Preview/Translate or ask a question in AI Chat (after seeing the consent
+                notice).
+                <br />• Document contents, prompts, and PDF encryption passwords are never logged;
+                passwords are held purely in memory for encryption/unlocking.
+              </Typography>
+            </Box>
+
+            <Divider />
+
+            <Box>
+              <Typography variant="subtitle2" fontWeight={700} gutterBottom>
+                Terms &amp; Abuse Reporting
+              </Typography>
+              <Typography variant="body2" color="text.secondary">
+                PDF Studio is strictly for everyday documents (resumes, forms, invoices, notes).
+                Forgery or tampering with official records is illegal. To report abuse or security
+                concerns, contact{' '}
+                <a href="mailto:abuse@pdfstudio.local" data-testid="abuse-contact-link">
+                  abuse@pdfstudio.local
+                </a>
+                .
               </Typography>
             </Box>
           </Stack>

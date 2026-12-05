@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  secret-scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Gitleaks Secret Scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  backend-audit-and-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install Tesseract OCR (eng + hin) and system libs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng tesseract-ocr-hin libgl1 libglib2.0-0 libgomp1
+      - name: Install backend dependencies and run pip-audit
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt pip-audit
+          pip-audit -r backend/requirements.txt
+      - name: Run backend pytest suite
+        run: |
+          cd backend
+          pytest -v
+
+  frontend-audit-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install, audit, and build frontend
+        run: |
+          cd frontend
+          npm ci
+          npm audit --omit=dev --audit-level=moderate
+          npm run build
+
+  docker-build:
+    needs: [secret-scan, backend-audit-and-tests, frontend-audit-and-build]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Docker image
+        run: docker build -t pdf-studio:ci .
+      - name: Verify non-root user and Tesseract languages inside image
+        run: |
+          USER_ID=$(docker run --rm --entrypoint id pdf-studio:ci -u)
+          test "$USER_ID" = "1000"
+          docker run --rm --entrypoint tesseract pdf-studio:ci --list-langs | grep -qx eng
+          docker run --rm --entrypoint tesseract pdf-studio:ci --list-langs | grep -qx hin

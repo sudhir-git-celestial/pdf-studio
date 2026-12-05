@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
+const externalBaseUrl = process.env.E2E_BASE_URL || '';
+
 export default defineConfig({
   testDir: './tests',
   fullyParallel: false,
@@ -17,7 +19,7 @@ export default defineConfig({
   reporter: [['list'], ['html', { open: 'never' }]],
   outputDir: './test-results',
   use: {
-    baseURL: 'http://127.0.0.1:5174',
+    baseURL: externalBaseUrl || 'http://127.0.0.1:5174',
     headless: true,
     browserName: 'chromium',
     screenshot: 'only-on-failure',
@@ -40,29 +42,35 @@ export default defineConfig({
       },
     },
   ],
-  webServer: [
-    {
-      command: `${path.join(rootDir, 'backend/.venv/bin/uvicorn')} main:app --host 127.0.0.1 --port 8100`,
-      cwd: path.join(rootDir, 'backend'),
-      url: 'http://127.0.0.1:8100/health',
-      env: {
-        ...process.env,
-        PDF_STUDIO_CORS_ORIGINS: 'http://127.0.0.1:5174,http://localhost:5174',
-        PDF_STUDIO_RATE_LIMIT_REQUESTS: '2000',
-      },
-      reuseExistingServer: false,
-      timeout: 30_000,
-    },
-    {
-      command: 'npm run dev -- --host 127.0.0.1 --port 5174 --strictPort',
-      cwd: path.join(rootDir, 'frontend'),
-      url: 'http://127.0.0.1:5174',
-      env: {
-        ...process.env,
-        VITE_PROXY_TARGET: 'http://127.0.0.1:8100',
-      },
-      reuseExistingServer: false,
-      timeout: 30_000,
-    },
-  ],
+  webServer: externalBaseUrl
+    ? undefined
+    : [
+        {
+          command: `${path.join(rootDir, 'backend/.venv/bin/uvicorn')} main:app --host 127.0.0.1 --port 8100`,
+          cwd: path.join(rootDir, 'backend'),
+          url: 'http://127.0.0.1:8100/api/health',
+          env: {
+            ...process.env,
+            PDF_STUDIO_CORS_ORIGINS: 'http://127.0.0.1:5174,http://localhost:5174',
+            PDF_STUDIO_RATE_LIMIT_REQUESTS: '2000',
+            PDF_STUDIO_AI_PROVIDER: 'fake',
+            PDF_STUDIO_PHOTO_PROVIDER: 'fake',
+            PDF_STUDIO_AI_RATE_LIMIT_REQUESTS: '500',
+            PDF_STUDIO_MAX_HEAVY_JOBS: '8',
+          },
+          reuseExistingServer: false,
+          timeout: 30_000,
+        },
+        {
+          command: 'npm run dev -- --host 127.0.0.1 --port 5174 --strictPort',
+          cwd: path.join(rootDir, 'frontend'),
+          url: 'http://127.0.0.1:5174',
+          env: {
+            ...process.env,
+            VITE_PROXY_TARGET: 'http://127.0.0.1:8100',
+          },
+          reuseExistingServer: false,
+          timeout: 30_000,
+        },
+      ],
 });

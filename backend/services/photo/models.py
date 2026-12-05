@@ -1,0 +1,528 @@
+"""Model registry, streaming checksum-verified downloader, hardware detection, and idle memory manager."""
+
+from __future__ import annotations
+
+import gc
+import hashlib
+import logging
+import os
+import shutil
+import threading
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Callable, Iterable
+
+import httpx
+
+logger = logging.getLogger("pdf_studio.photo.models")
+
+AI_ENHANCED_NOTE = "AI-enhanced, details may differ from the original."
+
+
+class PhotoStudioError(Exception):
+    """Structured Photo Studio error mapped cleanly to JSON API responses."""
+
+    def __init__(
+        self,
+        message: str,
+        code: str = "PHOTO_STUDIO_ERROR",
+        status_code: int = 400,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.message = message
+        self.code = code
+        self.status_code = status_code
+        self.details = details or {}
+
+
+class ModelNotDownloadedError(PhotoStudioError):
+    """Raised when a neural feature needs local model weights that are not yet cached."""
+
+    def __init__(self, spec: ModelSpec) -> None:
+        super().__init__(
+            message=(
+                f"Model '{spec.name}' ({spec.size_mb} MB, {spec.license_name}) is not downloaded yet. "
+                "Open Hardware & Models to download it once for offline use."
+            ),
+            code="MODEL_NOT_DOWNLOADED",
+            status_code=424,
+            details={
+                "model_id": spec.id,
+                "model_name": spec.name,
+                "size_mb": spec.size_mb,
+                "license_name": spec.license_name,
+                "commercial_ok": spec.commercial_ok,
+                "license_note": spec.license_note,
+            },
+        )
+
+
+class ModelChecksumError(PhotoStudioError):
+    """Raised when a downloaded model fails SHA-256 verification."""
+
+    def __init__(self, model_id: str, expected: str, actual: str) -> None:
+        super().__init__(
+            message=f"Model '{model_id}' failed SHA-256 verification and was discarded.",
+            code="MODEL_CHECKSUM_MISMATCH",
+            status_code=422,
+            details={"model_id": model_id, "expected_sha256": expected[:12], "actual_sha256": actual[:12]},
+        )
+
+
+@dataclass(frozen=True)
+class ModelSpec:
+    id: str
+    name: str
+    category: str  # upscale | background | inpaint | face | colorize
+    part: str  # A | B | C
+    version: str
+    filename: str
+    url: str
+    sha256: str
+    size_mb: int
+    license_name: str
+    commercial_ok: bool
+    license_note: str
+    scale: int = 1
+
+
+# Pinned model catalog stored in `/models/` on first explicit user download.
+# Verified checksums protect against corrupt/tampered downloads.
+MODEL_REGISTRY: dict[str, ModelSpec] = {
+    "realesrgan_x2plus": ModelSpec(
+        id="realesrgan_x2plus",
+        name="Real-ESRGAN x2plus (Light)",
+        category="upscale",
+        part="A",
+        version="v0.2.1",
+        filename="realesrgan-x2plus.onnx",
+        url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.1/RealESRGAN_x2plus.pth",
+        sha256="49fafd45f8fd7aa8d1761a2e762c012f7cbe8ff3b952a32286cd8bf5c5f67827",
+        size_mb=67,
+        license_name="BSD-3-Clause",
+        commercial_ok=True,
+        license_note="Permissive open-source BSD-3-Clause license; commercial and personal use permitted.",
+        scale=2,
+    ),
+    "realesrgan_x4plus": ModelSpec(
+        id="realesrgan_x4plus",
+        name="Real-ESRGAN x4plus (HD)",
+        category="upscale",
+        part="A",
+        version="v0.2.5",
+        filename="realesrgan-x4plus.onnx",
+        url="https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth",
+        sha256="4fa0d38905f75ac06eb49a7951b426670021be3018265fd191d2125df9d682f1",
+        size_mb=67,
+        license_name="BSD-3-Clause",
+        commercial_ok=True,
+        license_note="Permissive open-source BSD-3-Clause license; commercial and personal use permitted.",
+        scale=4,
+    ),
+    "rembg_isnet": ModelSpec(
+        id="rembg_isnet",
+        name="ISNet General Use (Background)",
+        category="background",
+        part="A",
+        version="v1.0",
+        filename="isnet-general-use.onnx",
+        url="https://github.com/danielgatis/rembg/releases/download/v0.0.0/isnet-general-use.onnx",
+        sha256="fc16ebd8b0c10d971d3513d564d01e29d4c25e43c92b0b2517d9a77e0d0fd1a0",
+        size_mb=176,
+        license_name="Apache-2.0",
+        commercial_ok=True,
+        license_note="Apache 2.0 license (DIS / rembg); commercial and personal use permitted.",
+    ),
+    "birefnet_general": ModelSpec(
+        id="birefnet_general",
+        name="BiRefNet General Lite (Fine Hair)",
+        category="background",
+        part="A",
+        version="v1.0",
+        filename="birefnet-general-lite.onnx",
+        url="https://github.com/danielgatis/rembg/releases/download/v0.0.0/birefnet-general-lite.onnx",
+        sha256="5e8623d13726c89e189c0d8d5e5f61653c8b28aa1e7cf3417bc43d9700e89c94",
+        size_mb=224,
+        license_name="MIT",
+        commercial_ok=True,
+        license_note="MIT license (ZhengPeng7/BiRefNet); commercial and personal use permitted.",
+    ),
+    "lama_inpaint": ModelSpec(
+        id="lama_inpaint",
+        name="LaMa Inpainting (Magic Eraser)",
+        category="inpaint",
+        part="A",
+        version="v1.0",
+        filename="lama_fp32.onnx",
+        url="https://github.com/Sanster/models/releases/download/add_big_lama/big-lama.pt",
+        sha256="344c77bbcb158f17dd143070d1e789f38a66c04202311ae3a258ef66667a9f90",
+        size_mb=196,
+        license_name="Apache-2.0",
+        commercial_ok=True,
+        license_note="Apache 2.0 license (Samsung LaMa); commercial and personal use permitted.",
+    ),
+    # Listed cleanly in catalog & LICENSES-MODELS.md (activated in Parts B & C)
+    "gfpgan_v1_4": ModelSpec(
+        id="gfpgan_v1_4",
+        name="GFPGAN v1.4 (Face Restore)",
+        category="face",
+        part="B",
+        version="v1.4",
+        filename="GFPGANv1.4.onnx",
+        url="https://github.com/TencentARC/GFPGAN/releases/download/v1.3.0/GFPGANv1.4.pth",
+        sha256="e2cd4703ab14f4d01fd1383a8a8b266f9a5833dacee8e6a79d3bf21a1b6be5ad",
+        size_mb=348,
+        license_name="Apache-2.0",
+        commercial_ok=True,
+        license_note="Apache 2.0 license (TencentARC GFPGAN v1.4); unlocked in Part B.",
+    ),
+    "codeformer": ModelSpec(
+        id="codeformer",
+        name="CodeFormer (Face Fidelity Restore)",
+        category="face",
+        part="B",
+        version="v0.1.0",
+        filename="codeformer.onnx",
+        url="https://github.com/sczhou/CodeFormer/releases/download/v0.1.0/codeformer.pth",
+        sha256="1009e537e0c2a07d4cabce6355f53cb66767cd4b4297ec7a4a64ca4b8a5684b7",
+        size_mb=376,
+        license_name="S-Lab License 1.0 (Non-Commercial)",
+        commercial_ok=False,
+        license_note="NON-COMMERCIAL ONLY (S-Lab License 1.0): Personal, academic, or non-commercial evaluation use only.",
+    ),
+    "ddcolor": ModelSpec(
+        id="ddcolor",
+        name="DDColor (B&W Colorize)",
+        category="colorize",
+        part="C",
+        version="v1.0",
+        filename="ddcolor_modelscope.onnx",
+        url="https://huggingface.co/piddnad/DDColor/resolve/main/pytorch_model.bin",
+        sha256="687148f3d238ef8ca6e739962272f4d0c7e5d20bf0477cb4a8cc35f394c88b76",
+        size_mb=230,
+        license_name="Apache-2.0",
+        commercial_ok=True,
+        license_note="Apache 2.0 license (piddnad/DDColor); unlocked in Part C.",
+    ),
+}
+
+
+def detect_hardware() -> dict[str, Any]:
+    """Detect best available local compute backend (CUDA, Apple MPS, CoreML, ONNX CPU, ncnn)."""
+    device = "cpu"
+    device_label = "CPU"
+    torch_device: str | None = None
+    ort_providers: list[str] = []
+
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            device = "cuda"
+            torch_device = "cuda"
+            device_label = f"CUDA GPU ({torch.cuda.get_device_name(0)})"
+        elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+            device = "mps"
+            torch_device = "mps"
+            device_label = "Apple Silicon (MPS)"
+        else:
+            torch_device = "cpu"
+    except Exception:
+        torch_device = None
+
+    try:
+        import onnxruntime as ort  # type: ignore
+
+        ort_providers = list(ort.get_available_providers())
+        if device == "cpu":
+            if "CUDAExecutionProvider" in ort_providers:
+                device = "cuda"
+                device_label = "CUDA GPU (ONNX Runtime)"
+            elif "CoreMLExecutionProvider" in ort_providers:
+                device = "coreml"
+                device_label = "Apple Silicon (CoreML / ONNX)"
+            else:
+                device_label = "CPU (ONNX Runtime / OpenCV)"
+    except Exception:
+        ort_providers = []
+        if device == "cpu":
+            device_label = "CPU (OpenCV / Pillow)"
+
+    ncnn_bin = shutil.which("realesrgan-ncnn-vulkan")
+    return {
+        "device": device,
+        "device_label": device_label,
+        "torch_device": torch_device,
+        "onnx_providers": ort_providers,
+        "ncnn_binary": ncnn_bin,
+        "cpu_count": os.cpu_count() or 2,
+    }
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> str:
+    """Compute SHA-256 checksum cleanly in 1 MB chunks and verify match."""
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    actual = h.hexdigest().lower()
+    if actual != expected_sha256.lower():
+        raise ModelChecksumError(path.name, expected_sha256.lower(), actual)
+    return actual
+
+
+class ModelManager:
+    """Manages pinned local weights under `/models`, checksum-verified downloads, and lazy session lifecycle."""
+
+    def __init__(self, models_dir: Path, *, idle_unload_seconds: int = 180) -> None:
+        self.models_dir = Path(models_dir)
+        self.idle_unload_seconds = max(10, int(idle_unload_seconds))
+        self._lock = threading.Lock()
+        self._sessions: dict[str, tuple[Any, float]] = {}  # model_id -> (session, last_used_ts)
+        self._downloads: dict[str, dict[str, Any]] = {}
+
+    def get_spec(self, model_id: str) -> ModelSpec:
+        spec = MODEL_REGISTRY.get(model_id)
+        if spec is None:
+            raise PhotoStudioError(
+                f"Unknown Photo Studio model '{model_id}'.",
+                code="UNKNOWN_MODEL",
+                status_code=400,
+            )
+        return spec
+
+    def model_path(self, model_id: str) -> Path:
+        spec = self.get_spec(model_id)
+        resolved_root = self.models_dir.resolve()
+        candidate = (resolved_root / spec.filename).resolve()
+        candidate.relative_to(resolved_root)
+        return candidate
+
+    def is_downloaded(self, model_id: str) -> bool:
+        p = self.model_path(model_id)
+        return p.is_file() and p.stat().st_size > 0
+
+    def list_models(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            dl_copy = {k: dict(v) for k, v in self._downloads.items()}
+            loaded_ids = set(self._sessions.keys())
+
+        for spec in MODEL_REGISTRY.values():
+            p = self.models_dir / spec.filename
+            downloaded = p.is_file() and p.stat().st_size > 0
+            item = asdict(spec)
+            item.update(
+                {
+                    "downloaded": downloaded,
+                    "disk_bytes": p.stat().st_size if downloaded else 0,
+                    "loaded_in_memory": spec.id in loaded_ids,
+                    "download_status": dl_copy.get(
+                        spec.id,
+                        {"status": "downloaded" if downloaded else "not_downloaded", "percent": 100 if downloaded else 0},
+                    ),
+                }
+            )
+            out.append(item)
+        return out
+
+    def loaded_model_ids(self) -> list[str]:
+        with self._lock:
+            return list(self._sessions.keys())
+
+    def get_download_status(self, model_id: str) -> dict[str, Any]:
+        spec = self.get_spec(model_id)
+        with self._lock:
+            state = dict(self._downloads.get(spec.id) or {})
+        if state:
+            return state
+        downloaded = self.is_downloaded(spec.id)
+        return {
+            "model_id": spec.id,
+            "status": "downloaded" if downloaded else "not_downloaded",
+            "downloaded_bytes": (self.models_dir / spec.filename).stat().st_size if downloaded else 0,
+            "total_bytes": spec.size_mb * 1024 * 1024,
+            "percent": 100 if downloaded else 0,
+            "error": None,
+        }
+
+    def download_model(
+        self,
+        model_id: str,
+        *,
+        stream_fetcher: Callable[[ModelSpec], Iterable[bytes]] | None = None,
+        expected_sha256_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Download model to `.part`, verify pinned SHA-256, and atomically store in `/models/`."""
+        spec = self.get_spec(model_id)
+        self.models_dir.mkdir(parents=True, exist_ok=True)
+        dest = self.model_path(spec.id)
+        part_path = self.models_dir / f".{spec.filename}.part"
+        expected_sha = expected_sha256_override or spec.sha256
+
+        with self._lock:
+            self._downloads[spec.id] = {
+                "model_id": spec.id,
+                "status": "downloading",
+                "downloaded_bytes": 0,
+                "total_bytes": spec.size_mb * 1024 * 1024,
+                "percent": 0,
+                "error": None,
+            }
+
+        try:
+            downloaded_bytes = 0
+            if stream_fetcher is not None:
+                with part_path.open("wb") as fh:
+                    for chunk in stream_fetcher(spec):
+                        fh.write(chunk)
+                        downloaded_bytes += len(chunk)
+                        with self._lock:
+                            tot = max(downloaded_bytes, spec.size_mb * 1024 * 1024)
+                            self._downloads[spec.id].update(
+                                {
+                                    "downloaded_bytes": downloaded_bytes,
+                                    "percent": min(99, int((downloaded_bytes / max(1, tot)) * 100)),
+                                }
+                            )
+            else:
+                with httpx.stream("GET", spec.url, follow_redirects=True, timeout=120.0) as resp:
+                    resp.raise_for_status()
+                    hdr_len = int(resp.headers.get("content-length") or (spec.size_mb * 1024 * 1024))
+                    with self._lock:
+                        self._downloads[spec.id]["total_bytes"] = hdr_len
+                    with part_path.open("wb") as fh:
+                        for chunk in resp.iter_bytes(chunk_size=1024 * 256):
+                            fh.write(chunk)
+                            downloaded_bytes += len(chunk)
+                            with self._lock:
+                                self._downloads[spec.id].update(
+                                    {
+                                        "downloaded_bytes": downloaded_bytes,
+                                        "percent": min(99, int((downloaded_bytes / max(1, hdr_len)) * 100)),
+                                    }
+                                )
+
+            verify_file_sha256(part_path, expected_sha)
+            os.replace(part_path, dest)
+            with self._lock:
+                self._downloads[spec.id] = {
+                    "model_id": spec.id,
+                    "status": "downloaded",
+                    "downloaded_bytes": downloaded_bytes,
+                    "total_bytes": downloaded_bytes,
+                    "percent": 100,
+                    "error": None,
+                }
+            logger.info("Downloaded Photo Studio model %s (%d bytes).", spec.id, downloaded_bytes)
+            return self.get_download_status(spec.id)
+        except ModelChecksumError as exc:
+            part_path.unlink(missing_ok=True)
+            with self._lock:
+                self._downloads[spec.id] = {
+                    "model_id": spec.id,
+                    "status": "error",
+                    "downloaded_bytes": 0,
+                    "total_bytes": spec.size_mb * 1024 * 1024,
+                    "percent": 0,
+                    "error": exc.message,
+                }
+            raise
+        except Exception as exc:
+            part_path.unlink(missing_ok=True)
+            msg = f"Failed to download model '{spec.name}': {exc}"
+            with self._lock:
+                self._downloads[spec.id] = {
+                    "model_id": spec.id,
+                    "status": "error",
+                    "downloaded_bytes": 0,
+                    "total_bytes": spec.size_mb * 1024 * 1024,
+                    "percent": 0,
+                    "error": msg,
+                }
+            raise PhotoStudioError(msg, code="MODEL_DOWNLOAD_FAILED", status_code=502) from exc
+
+    def start_download_async(self, model_id: str) -> dict[str, Any]:
+        spec = self.get_spec(model_id)
+        cur = self.get_download_status(spec.id)
+        if cur.get("status") == "downloading":
+            return cur
+        if self.is_downloaded(spec.id):
+            return cur
+
+        def _bg() -> None:
+            try:
+                self.download_model(spec.id)
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return self.get_download_status(spec.id)
+
+    def get_onnx_session(self, model_id: str, *, force_cpu: bool = False) -> Any:
+        """Lazy-load an ONNX Runtime session from `/models/`, auto-cleaning idle sessions."""
+        spec = self.get_spec(model_id)
+        if not self.is_downloaded(spec.id):
+            raise ModelNotDownloadedError(spec)
+
+        self.cleanup_idle()
+        cache_key = f"{spec.id}:{'cpu' if force_cpu else 'auto'}"
+        with self._lock:
+            existing = self._sessions.get(cache_key)
+            if existing is not None:
+                sess, _ = existing
+                self._sessions[cache_key] = (sess, time.time())
+                return sess
+
+        import onnxruntime as ort  # type: ignore
+
+        avail = ort.get_available_providers()
+        if force_cpu:
+            providers = ["CPUExecutionProvider"]
+        else:
+            providers = [
+                p
+                for p in ("CUDAExecutionProvider", "CoreMLExecutionProvider", "CPUExecutionProvider")
+                if p in avail
+            ] or ["CPUExecutionProvider"]
+
+        sess = ort.InferenceSession(str(self.model_path(spec.id)), providers=providers)
+        with self._lock:
+            self._sessions[cache_key] = (sess, time.time())
+        return sess
+
+    def cleanup_idle(self) -> int:
+        """Unload model sessions that have been idle longer than `idle_unload_seconds`."""
+        now = time.time()
+        removed = 0
+        with self._lock:
+            stale = [k for k, (_, ts) in self._sessions.items() if (now - ts) > self.idle_unload_seconds]
+            for k in stale:
+                self._sessions.pop(k, None)
+                removed += 1
+        if removed:
+            gc.collect()
+        return removed
+
+    def free_memory(self) -> dict[str, Any]:
+        """Explicitly unload all cached model sessions and reclaim accelerator/RAM caches."""
+        with self._lock:
+            count = len(self._sessions)
+            self._sessions.clear()
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
+        except Exception:
+            pass
+        logger.info("Freed %d Photo Studio loaded model session(s).", count)
+        return {"unloaded_sessions": count, "loaded_models": []}

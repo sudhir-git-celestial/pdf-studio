@@ -1,4 +1,5 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   AppBar,
   Box,
@@ -20,10 +21,10 @@ import DarkModeOutlinedIcon from '@mui/icons-material/DarkModeOutlined';
 import LightModeOutlinedIcon from '@mui/icons-material/LightModeOutlined';
 import HelpOutlineOutlinedIcon from '@mui/icons-material/HelpOutlineOutlined';
 import SearchOutlinedIcon from '@mui/icons-material/SearchOutlined';
-import ViewSidebarOutlinedIcon from '@mui/icons-material/ViewSidebarOutlined';
-import TuneOutlinedIcon from '@mui/icons-material/TuneOutlined';
 import KeyboardCommandKeyIcon from '@mui/icons-material/KeyboardCommandKey';
-import { getDownloadUrl } from '../api/client';
+import DeleteForeverOutlinedIcon from '@mui/icons-material/DeleteForeverOutlined';
+import { AppModeTabs } from './AppModeTabs';
+import { ApiError, deleteAllSessionFiles, fetchSignedDownloadUrl } from '../api/client';
 import { useEditorStore } from '../store/useEditorStore';
 
 interface TopBarProps {
@@ -34,6 +35,8 @@ export function TopBar({ onUploadNew }: TopBarProps) {
   const theme = useTheme();
   const isMobile = useMediaQuery(theme.breakpoints.down('md'));
   const uploadInputRef = useRef<HTMLInputElement>(null);
+  const queryClient = useQueryClient();
+  const [deleting, setDeleting] = useState(false);
 
   const history = useEditorStore((s) => s.history);
   const historyIndex = useEditorStore((s) => s.historyIndex);
@@ -48,22 +51,50 @@ export function TopBar({ onUploadNew }: TopBarProps) {
   const setCommandPaletteOpen = useEditorStore((s) => s.setCommandPaletteOpen);
   const setSearchOpen = useEditorStore((s) => s.setSearchOpen);
   const searchOpen = useEditorStore((s) => s.searchOpen);
-  const setMobileThumbnailsOpen = useEditorStore((s) => s.setMobileThumbnailsOpen);
-  const setMobileSheetOpen = useEditorStore((s) => s.setMobileSheetOpen);
+  const resetDocument = useEditorStore((s) => s.resetDocument);
+  const showToast = useEditorStore((s) => s.showToast);
 
   const currentVersion = history[historyIndex];
   const canUndo = historyIndex > 0;
   const canRedo = historyIndex >= 0 && historyIndex < history.length - 1;
 
-  const handleDownload = () => {
+  const handleDownload = async () => {
     if (!currentVersion) return;
-    const link = document.createElement('a');
-    link.href = getDownloadUrl(currentVersion.file_id, false);
-    const base = (originalFileName || 'document').replace(/\.[^.]+$/, '');
-    link.download = `${base}-edited.pdf`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
+    try {
+      const signedUrl = await fetchSignedDownloadUrl(currentVersion.file_id, false);
+      const link = document.createElement('a');
+      link.href = signedUrl;
+      const base = (originalFileName || 'document').replace(/\.[^.]+$/, '');
+      link.download = `${base}-edited.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+    } catch {
+      showToast('Could not generate signed download link.', 'error');
+    }
+  };
+
+  const handleDeleteNow = async () => {
+    if (deleting) return;
+    setDeleting(true);
+    try {
+      await queryClient.cancelQueries();
+      await deleteAllSessionFiles();
+      queryClient.clear();
+      resetDocument();
+      showToast('All uploaded files and versions permanently deleted.', 'success');
+    } catch (err) {
+      if (err instanceof ApiError && (err.code === 'INVALID_SESSION' || err.code === 'FILE_NOT_FOUND')) {
+        queryClient.clear();
+        resetDocument();
+        showToast('All uploaded files cleared.', 'info');
+        return;
+      }
+      const msg = err instanceof ApiError ? err.message : 'Could not delete session files.';
+      showToast(msg, 'error');
+    } finally {
+      setDeleting(false);
+    }
   };
 
   return (
@@ -77,25 +108,12 @@ export function TopBar({ onUploadNew }: TopBarProps) {
         bgcolor: 'background.paper',
       }}
     >
-      <Toolbar variant="dense" sx={{ gap: 0.75, minHeight: 52, px: { xs: 1, sm: 2 } }}>
-        {isMobile && (
-          <Tooltip title="Page thumbnails">
-            <IconButton
-              aria-label="Open page thumbnails"
-              data-testid="mobile-thumbnails-btn"
-              onClick={() => setMobileThumbnailsOpen(true)}
-              size="small"
-            >
-              <ViewSidebarOutlinedIcon />
-            </IconButton>
-          </Tooltip>
-        )}
-
+      <Toolbar variant="dense" sx={{ gap: { xs: 0, sm: 0.75 }, minHeight: 52, px: { xs: 0.5, sm: 2 }, flexWrap: { xs: 'wrap', lg: 'nowrap' } }}>
         <Typography
           variant="subtitle1"
           fontWeight={700}
           noWrap
-          sx={{ mr: { xs: 'auto', md: 1 }, maxWidth: { xs: 130, sm: 220 } }}
+          sx={{ mr: { xs: 'auto', md: 1 }, maxWidth: { xs: 44, sm: 220 }, fontSize: { xs: '0.8rem', sm: '1rem' } }}
         >
           PDF Studio
         </Typography>
@@ -126,7 +144,8 @@ export function TopBar({ onUploadNew }: TopBarProps) {
           }}
         />
 
-        <Stack direction="row" spacing={0.5} alignItems="center">
+        <Stack direction="row" spacing={{ xs: 0.25, sm: 0.5 }} alignItems="center" flexWrap="wrap">
+          <AppModeTabs />
           <Tooltip title="Upload new file">
             {isMobile ? (
               <IconButton
@@ -178,17 +197,19 @@ export function TopBar({ onUploadNew }: TopBarProps) {
             </span>
           </Tooltip>
 
-          <Tooltip title="Search text (Ctrl+F)">
-            <IconButton
-              aria-label="Search text"
-              data-testid="topbar-search-btn"
-              size="small"
-              color={searchOpen ? 'primary' : 'default'}
-              onClick={() => setSearchOpen(!searchOpen)}
-            >
-              <SearchOutlinedIcon />
-            </IconButton>
-          </Tooltip>
+          {!isMobile && (
+            <Tooltip title="Search text (Ctrl+F)">
+              <IconButton
+                aria-label="Search text"
+                data-testid="topbar-search-btn"
+                size="small"
+                color={searchOpen ? 'primary' : 'default'}
+                onClick={() => setSearchOpen(!searchOpen)}
+              >
+                <SearchOutlinedIcon />
+              </IconButton>
+            </Tooltip>
+          )}
 
           {!isMobile && (
             <Tooltip title="Command Palette (Ctrl+K)">
@@ -211,6 +232,33 @@ export function TopBar({ onUploadNew }: TopBarProps) {
             </Tooltip>
           )}
 
+          <Tooltip title="Delete my file now">
+            {isMobile ? (
+              <IconButton
+                aria-label="Delete my file now"
+                data-testid="delete-now-btn"
+                size="small"
+                color="error"
+                disabled={deleting}
+                onClick={() => void handleDeleteNow()}
+              >
+                <DeleteForeverOutlinedIcon />
+              </IconButton>
+            ) : (
+              <Button
+                size="small"
+                variant="outlined"
+                color="error"
+                startIcon={<DeleteForeverOutlinedIcon />}
+                data-testid="delete-now-btn"
+                disabled={deleting}
+                onClick={() => void handleDeleteNow()}
+              >
+                Delete Now
+              </Button>
+            )}
+          </Tooltip>
+
           <Tooltip title="Download PDF">
             {isMobile ? (
               <IconButton
@@ -218,7 +266,7 @@ export function TopBar({ onUploadNew }: TopBarProps) {
                 data-testid="download-btn"
                 size="small"
                 color="primary"
-                onClick={handleDownload}
+                onClick={() => void handleDownload()}
               >
                 <DownloadOutlinedIcon />
               </IconButton>
@@ -228,7 +276,7 @@ export function TopBar({ onUploadNew }: TopBarProps) {
                 variant="contained"
                 startIcon={<DownloadOutlinedIcon />}
                 data-testid="download-btn"
-                onClick={handleDownload}
+                onClick={() => void handleDownload()}
               >
                 Download
               </Button>
@@ -256,20 +304,6 @@ export function TopBar({ onUploadNew }: TopBarProps) {
               <HelpOutlineOutlinedIcon />
             </IconButton>
           </Tooltip>
-
-          {isMobile && (
-            <Tooltip title="Open tools panel">
-              <IconButton
-                aria-label="Tools"
-                data-testid="mobile-tools-btn"
-                size="small"
-                color="primary"
-                onClick={() => setMobileSheetOpen(true)}
-              >
-                <TuneOutlinedIcon />
-              </IconButton>
-            </Tooltip>
-          )}
         </Stack>
       </Toolbar>
 

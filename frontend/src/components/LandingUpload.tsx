@@ -15,6 +15,10 @@ import DarkModeOutlinedIcon from '@mui/icons-material/DarkModeOutlined';
 import LightModeOutlinedIcon from '@mui/icons-material/LightModeOutlined';
 import HelpOutlineOutlinedIcon from '@mui/icons-material/HelpOutlineOutlined';
 import DescriptionOutlinedIcon from '@mui/icons-material/DescriptionOutlined';
+import PhotoSizeSelectLargeOutlinedIcon from '@mui/icons-material/PhotoSizeSelectLargeOutlined';
+import ImageOutlinedIcon from '@mui/icons-material/ImageOutlined';
+import AutoFixHighOutlinedIcon from '@mui/icons-material/AutoFixHighOutlined';
+import { AppModeTabs } from './AppModeTabs';
 import { useEditorStore } from '../store/useEditorStore';
 import { FooterNotice } from './FooterNotice';
 
@@ -31,6 +35,7 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
   const themeMode = useEditorStore((s) => s.themeMode);
   const toggleTheme = useEditorStore((s) => s.toggleTheme);
   const setHelpOpen = useEditorStore((s) => s.setHelpOpen);
+  const setWorkspaceMode = useEditorStore((s) => s.setWorkspaceMode);
   const uploadProgress = useEditorStore((s) => s.uploadProgress);
 
   const handleFiles = (files: FileList | null) => {
@@ -43,6 +48,8 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
       data-testid="landing-upload"
       sx={{
         minHeight: '100dvh',
+        maxWidth: '100vw',
+        overflowX: 'clip',
         display: 'flex',
         flexDirection: 'column',
         bgcolor: 'background.default',
@@ -54,8 +61,10 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
-          px: { xs: 2, sm: 4 },
-          py: 2,
+          flexWrap: 'wrap',
+          gap: 1,
+          px: { xs: 1.5, sm: 4 },
+          py: 1.5,
         }}
       >
         <Stack direction="row" spacing={1.25} alignItems="center">
@@ -70,12 +79,14 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
           </Box>
         </Stack>
 
-        <Stack direction="row" spacing={0.5} alignItems="center">
+        <Stack direction="row" spacing={0.5} alignItems="center" flexWrap="wrap">
+          <AppModeTabs />
           <Tooltip title="Feature Guide & Help">
             <IconButton
               aria-label="Help and Feature Guide"
               data-testid="landing-help-btn"
               onClick={() => setHelpOpen(true)}
+              sx={{ minWidth: 44, minHeight: 44 }}
             >
               <HelpOutlineOutlinedIcon />
             </IconButton>
@@ -85,6 +96,7 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
               aria-label="Toggle theme"
               data-testid="landing-theme-toggle"
               onClick={toggleTheme}
+              sx={{ minWidth: 44, minHeight: 44 }}
             >
               {themeMode === 'light' ? <DarkModeOutlinedIcon /> : <LightModeOutlinedIcon />}
             </IconButton>
@@ -97,8 +109,10 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
         sx={{
           flex: 1,
           display: 'flex',
+          flexDirection: 'column',
           alignItems: 'center',
           justifyContent: 'center',
+          gap: 2.5,
           p: { xs: 2, sm: 4 },
         }}
       >
@@ -116,8 +130,8 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
           }}
           sx={{
             width: '100%',
-            maxWidth: 560,
-            p: { xs: 3, sm: 5 },
+            maxWidth: 640,
+            p: { xs: 3, sm: 4.5 },
             textAlign: 'center',
             border: 2,
             borderStyle: 'dashed',
@@ -131,7 +145,7 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
             color="primary"
             sx={{ fontSize: 56, mb: 1.5 }}
           />
-          <Typography variant="h5" fontWeight={700} gutterBottom>
+          <Typography variant="h5" component="h1" fontWeight={700} gutterBottom>
             Open a document to begin
           </Typography>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 3 }}>
@@ -189,6 +203,128 @@ export function LandingUpload({ onSelectFile }: LandingUploadProps) {
             ))}
           </Stack>
         </Paper>
+
+        {/* Photo Studio, Image Tools & Image Studio Cards */}
+        <Box
+          sx={{
+            width: '100%',
+            maxWidth: 760,
+            display: 'grid',
+            gridTemplateColumns: { xs: '1fr', md: '1fr 1fr 1fr' },
+            gap: 2,
+          }}
+        >
+          <Paper
+            variant="outlined"
+            data-testid="landing-photo-studio-card"
+            sx={{
+              p: 2.25,
+              borderRadius: 2.5,
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'space-between',
+              gap: 1.5,
+              transition: 'border-color 160ms ease, box-shadow 160ms ease',
+              '&:hover': { borderColor: 'primary.main', boxShadow: 2 },
+            }}
+          >
+            <Stack direction="row" spacing={1.25} alignItems="flex-start">
+              <AutoFixHighOutlinedIcon color="primary" sx={{ mt: 0.25 }} />
+              <Box sx={{ textAlign: 'left' }}>
+                <Typography variant="subtitle1" fontWeight={700}>
+                  Photo Studio
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Offline local AI upscale (2×/4×), denoise, background remove/blur &amp; Magic Eraser object removal.
+                </Typography>
+              </Box>
+            </Stack>
+            <Button
+              variant="outlined"
+              fullWidth
+              startIcon={<AutoFixHighOutlinedIcon />}
+              data-testid="landing-open-photo-studio-btn"
+              onClick={() => setWorkspaceMode('photo-studio')}
+              sx={{ minHeight: 44, justifyContent: 'center' }}
+            >
+              Open Photo Studio
+            </Button>
+          </Paper>
+
+          <Paper
+            variant="outlined"
+            data-testid="landing-image-tools-card"
+            sx={{
+              p: 2.25,
+              borderRadius: 2.5,
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'space-between',
+              gap: 1.5,
+              transition: 'border-color 160ms ease, box-shadow 160ms ease',
+              '&:hover': { borderColor: 'primary.main', boxShadow: 2 },
+            }}
+          >
+            <Stack direction="row" spacing={1.25} alignItems="flex-start">
+              <PhotoSizeSelectLargeOutlinedIcon color="primary" sx={{ mt: 0.25 }} />
+              <Box sx={{ textAlign: 'left' }}>
+                <Typography variant="subtitle1" fontWeight={700}>
+                  Image Tools
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Compress images to any exact KB/MB target size, crop &amp; resize with presets, convert formats, and process locally.
+                </Typography>
+              </Box>
+            </Stack>
+            <Button
+              variant="outlined"
+              fullWidth
+              startIcon={<PhotoSizeSelectLargeOutlinedIcon />}
+              data-testid="landing-open-image-tools-btn"
+              onClick={() => setWorkspaceMode('image-tools')}
+              sx={{ minHeight: 44, justifyContent: 'center' }}
+            >
+              Open Image Tools
+            </Button>
+          </Paper>
+
+          <Paper
+            variant="outlined"
+            data-testid="landing-image-studio-card"
+            sx={{
+              p: 2.25,
+              borderRadius: 2.5,
+              display: 'flex',
+              flexDirection: 'column',
+              justifyContent: 'space-between',
+              gap: 1.5,
+              transition: 'border-color 160ms ease, box-shadow 160ms ease',
+              '&:hover': { borderColor: 'primary.main', boxShadow: 2 },
+            }}
+          >
+            <Stack direction="row" spacing={1.25} alignItems="flex-start">
+              <ImageOutlinedIcon color="primary" sx={{ mt: 0.25 }} />
+              <Box sx={{ textAlign: 'left' }}>
+                <Typography variant="subtitle1" fontWeight={700}>
+                  Image Studio
+                </Typography>
+                <Typography variant="body2" color="text.secondary">
+                  Canvas editor for OCR text replacement, shapes, layers, and filters.
+                </Typography>
+              </Box>
+            </Stack>
+            <Button
+              variant="text"
+              fullWidth
+              startIcon={<ImageOutlinedIcon />}
+              data-testid="landing-open-image-studio-btn"
+              onClick={() => setWorkspaceMode('image')}
+              sx={{ minHeight: 44 }}
+            >
+              Open Image Studio
+            </Button>
+          </Paper>
+        </Box>
       </Box>
 
       <FooterNotice />

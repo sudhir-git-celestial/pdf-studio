@@ -5,6 +5,20 @@ import { VitePWA } from 'vite-plugin-pwa';
 const apiTarget = process.env.VITE_PROXY_TARGET || 'http://127.0.0.1:8000';
 
 export default defineConfig({
+  optimizeDeps: {
+    entries: ['index.html', 'src/**/*.{ts,tsx}'],
+    include: [
+      '@mui/material',
+      '@emotion/react',
+      '@emotion/styled',
+      '@tanstack/react-query',
+      'zustand',
+      'pdfjs-dist',
+      'konva',
+      'react-konva',
+      'react-image-crop',
+    ],
+  },
   plugins: [
     react(),
     VitePWA({
@@ -41,19 +55,10 @@ export default defineConfig({
         ],
       },
       workbox: {
-        navigateFallbackDenylist: [
-          /^\/upload/,
-          /^\/edit/,
-          /^\/download/,
-          /^\/files/,
-          /^\/ocr/,
-          /^\/convert/,
-          /^\/compare/,
-          /^\/health/,
-        ],
+        navigateFallbackDenylist: [/^\/api/],
         runtimeCaching: [
           {
-            urlPattern: /^\/(upload|edit|download|files|ocr|convert|compare|health)/,
+            urlPattern: /^\/api\//,
             handler: 'NetworkOnly',
           },
         ],
@@ -70,6 +75,7 @@ export default defineConfig({
           'vendor-react': ['react', 'react-dom', 'zustand', '@tanstack/react-query'],
           'vendor-mui': ['@mui/material', '@mui/icons-material', '@emotion/react', '@emotion/styled'],
           'vendor-pdfjs': ['pdfjs-dist'],
+          'vendor-konva': ['konva', 'react-konva'],
         },
       },
     },
@@ -78,14 +84,7 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5173,
     proxy: {
-      '/upload': apiTarget,
-      '/edit': apiTarget,
-      '/download': apiTarget,
-      '/files': apiTarget,
-      '/health': apiTarget,
-      '/ocr': apiTarget,
-      '/convert': apiTarget,
-      '/compare': apiTarget,
+      '/api': apiTarget,
     },
   },
 });

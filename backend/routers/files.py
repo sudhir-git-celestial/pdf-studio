@@ -2,13 +2,28 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from fastapi import APIRouter, File, Query, Request, UploadFile
-from fastapi.responses import Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from middleware import error_response
+from middleware import error_response, get_client_ip
+from services.ai import AI_CONSENT_NOTICE, AINotConfiguredError, AIProviderError, UNCONFIGURED_MESSAGE
+from services.chat import stream_chat_sse
+from services.security import (
+    SecurityError,
+    sign_download_params,
+    verify_download_params,
+    verify_turnstile_token,
+)
+from services.fonts import (
+    get_font_file_path,
+    list_available_fonts,
+    list_supported_languages,
+    normalize_font_id,
+)
 from services.pdf_ops import (
     PdfOperationError,
     PdfValidationError,
@@ -79,134 +94,228 @@ from services.pdf_ops import (
     validate_image_asset,
 )
 from services.store import FileNotFoundInStoreError, InvalidFileIdError, TempFileStore
+from services.translate import MAX_TRANSLATE_PAGES, preview_translation
 
 router = APIRouter()
 
 
 class CropBox(BaseModel):
-    x: float
-    y: float
-    width: float
-    height: float
+    x: float = Field(ge=0.0, le=1.0)
+    y: float = Field(ge=0.0, le=1.0)
+    width: float = Field(gt=0.0, le=1.0)
+    height: float = Field(gt=0.0, le=1.0)
 
 
 class EditRequest(BaseModel):
-    file_id: str
+    file_id: str = Field(min_length=10, max_length=128)
     # add_blank
-    index: int | None = None
-    width: float | None = None
-    height: float | None = None
+    index: int | None = Field(default=None, ge=0, le=500)
+    width: float | None = Field(default=None, gt=10.0, le=14400.0)
+    height: float | None = Field(default=None, gt=10.0, le=14400.0)
     # delete / rotate / crop
-    pages: list[int] | None = None
+    pages: list[int] | None = Field(default=None, max_length=300)
     # duplicate
-    page: int | None = None
-    insert_at: int | None = None
+    page: int | None = Field(default=None, ge=1, le=500)
+    insert_at: int | None = Field(default=None, ge=0, le=500)
     # reorder
-    order: list[int] | None = None
+    order: list[int] | None = Field(default=None, max_length=500)
     # rotate
     angle: int | None = None
     # crop
     box: CropBox | None = None
+    target_box: CropBox | None = None
     # merge
-    other_file_ids: list[str] | None = None
+    other_file_ids: list[str] | None = Field(default=None, max_length=25)
     # split
-    range: str | None = None
+    range: str | None = Field(default=None, max_length=200)
     # insert
-    source_file_id: str | None = None
-    at_page: int | None = None
-    source_pages: list[int] | None = Field(default=None)
+    source_file_id: str | None = Field(default=None, max_length=128)
+    at_page: int | None = Field(default=None, ge=0, le=500)
+    source_pages: list[int] | None = Field(default=None, max_length=300)
     # search_replace
-    search_text: str | None = None
-    replace_text: str | None = None
+    search_text: str | None = Field(default=None, max_length=500)
+    replace_text: str | None = Field(default=None, max_length=500)
     case_sensitive: bool = False
     # add_textbox / edit_text_block
-    text: str | None = None
-    new_text: str | None = None
-    font: str | None = None
-    size: float | None = None
-    color: str | None = None
-    align: str | None = None
+    text: str | None = Field(default=None, max_length=20000)
+    new_text: str | None = Field(default=None, max_length=20000)
+    font: str | None = Field(default=None, max_length=120)
+    size: float | None = Field(default=None, gt=3.0, le=200.0)
+    color: str | None = Field(default=None, max_length=32)
+    align: str | None = Field(default=None, max_length=16)
     # images
-    asset_id: str | None = None
-    xref: int | None = None
+    asset_id: str | None = Field(default=None, max_length=128)
+    xref: int | None = Field(default=None, ge=1)
     # annotations & watermarks
-    annot_type: str | None = None
-    content: str | None = None
-    fill_color: str | None = None
-    opacity: float | None = None
+    annot_type: str | None = Field(default=None, max_length=40)
+    content: str | None = Field(default=None, max_length=10000)
+    fill_color: str | None = Field(default=None, max_length=32)
+    opacity: float | None = Field(default=None, ge=0.0, le=1.0)
     points: list[list[float]] | None = None
     strokes: list[list[list[float]]] | None = None
-    stamp_name: str | None = None
-    scale: float | None = None
+    stamp_name: str | None = Field(default=None, max_length=64)
+    scale: float | None = Field(default=None, gt=0.01, le=20.0)
     # pages extras
-    position: str | None = None
-    format: str | None = None
-    start_number: int | None = None
-    digits: int | None = None
-    prefix: str | None = None
-    header_left: str | None = None
-    header_center: str | None = None
-    header_right: str | None = None
-    footer_left: str | None = None
-    footer_center: str | None = None
-    footer_right: str | None = None
+    position: str | None = Field(default=None, max_length=32)
+    format: str | None = Field(default=None, max_length=64)
+    start_number: int | None = Field(default=None, ge=0, le=1000000)
+    digits: int | None = Field(default=None, ge=1, le=12)
+    prefix: str | None = Field(default=None, max_length=64)
+    header_left: str | None = Field(default=None, max_length=200)
+    header_center: str | None = Field(default=None, max_length=200)
+    header_right: str | None = Field(default=None, max_length=200)
+    footer_left: str | None = Field(default=None, max_length=200)
+    footer_center: str | None = Field(default=None, max_length=200)
+    footer_right: str | None = Field(default=None, max_length=200)
     labels: list[dict[str, Any]] | None = None
-    cols: int | None = None
-    rows: int | None = None
+    cols: int | None = Field(default=None, ge=1, le=8)
+    rows: int | None = Field(default=None, ge=1, le=8)
     landscape: bool | None = None
     # forms
     values: dict[str, Any] | None = None
-    field_name: str | None = None
-    field_type: str | None = None
-    options: list[str] | None = None
-    default_value: str | None = None
+    field_name: str | None = Field(default=None, max_length=120)
+    field_type: str | None = Field(default=None, max_length=32)
+    options: list[str] | None = Field(default=None, max_length=200)
+    default_value: str | None = Field(default=None, max_length=1000)
     # links & toc
-    kind: str | None = None
-    uri: str | None = None
-    target_page: int | None = None
-    entries: list[dict[str, Any]] | None = None
-    # security
-    user_pw: str | None = None
-    owner_pw: str | None = None
-    password: str | None = None
+    kind: str | None = Field(default=None, max_length=32)
+    uri: str | None = Field(default=None, max_length=2048)
+    target_page: int | None = Field(default=None, ge=1, le=500)
+    entries: list[dict[str, Any]] | None = Field(default=None, max_length=1000)
+    # security (passwords used purely in memory)
+    user_pw: str | None = Field(default=None, max_length=256)
+    owner_pw: str | None = Field(default=None, max_length=256)
+    password: str | None = Field(default=None, max_length=256)
     allow_print: bool = True
     allow_copy: bool = True
     allow_modify: bool = True
     allow_annotate: bool = True
     reset_fields: bool = False
     metadata: dict[str, str] | None = None
-    xmp: str | None = None
+    xmp: str | None = Field(default=None, max_length=200000)
     # optimize
     subset_fonts: bool = True
     clean_contents: bool = True
     remove_embedded_files: bool = False
     use_ez_save: bool = True
     # more (embedded, layers)
-    desc: str | None = None
-    number: int | None = None
+    desc: str | None = Field(default=None, max_length=256)
+    number: int | None = Field(default=None, ge=1)
     visible: bool | None = None
 
 
 class MarkupConvertRequest(BaseModel):
-    content: str
-    mode: str = "markdown"
+    content: str = Field(min_length=1, max_length=200000)
+    mode: str = Field(default="markdown", pattern="^(markdown|md|html)$")
 
 
 class CompareRequest(BaseModel):
-    file_id_a: str
-    file_id_b: str
+    file_id_a: str = Field(min_length=10, max_length=128)
+    file_id_b: str = Field(min_length=10, max_length=128)
 
 
 class OcrStartRequest(BaseModel):
-    file_id: str
-    language: str = "eng"
-    output_mode: str = "searchable_pdf"
-    dpi: int = 250
-    page_range: str | None = None
+    file_id: str = Field(min_length=10, max_length=128)
+    language: str = Field(default="eng", pattern="^(eng|hin|eng\\+hin)$")
+    output_mode: str = Field(default="searchable_pdf", pattern="^(searchable_pdf|text_only)$")
+    dpi: int = Field(default=250, ge=200, le=300)
+    page_range: str | None = Field(default=None, max_length=200)
+    turnstile_token: str | None = Field(default=None, max_length=4096)
 
 
-def _get_store(request: Request) -> TempFileStore:
-    return request.app.state.store
+class TranslatePreviewRequest(BaseModel):
+    file_id: str = Field(min_length=10, max_length=128)
+    target_language: str = Field(default="hi", min_length=2, max_length=40)
+    scope: str = Field(default="whole", pattern="^(whole|range|block)$")
+    page_range: str | None = Field(default=None, max_length=200)
+    block_id: str | None = Field(default=None, max_length=64)
+    preserve_entities: bool = True
+
+
+class TranslateStartRequest(BaseModel):
+    file_id: str = Field(min_length=10, max_length=128)
+    target_language: str = Field(default="hi", min_length=2, max_length=40)
+    scope: str = Field(default="whole", pattern="^(whole|range|block)$")
+    page_range: str | None = Field(default=None, max_length=200)
+    block_id: str | None = Field(default=None, max_length=64)
+    mode: str = Field(default="replace", pattern="^(replace|copy|bilingual)$")
+    preserve_entities: bool = True
+    turnstile_token: str | None = Field(default=None, max_length=4096)
+
+
+class ChatMessageRequest(BaseModel):
+    file_id: str = Field(min_length=10, max_length=128)
+    message: str = Field(min_length=1, max_length=4000)
+    current_page: int = Field(default=1, ge=1, le=500)
+    history: list[dict[str, str]] = Field(default_factory=list, max_length=30)
+    turnstile_token: str | None = Field(default=None, max_length=4096)
+
+
+class _SessionScopedStore:
+    """Enforces session ownership on every store read/write automatically (anti-IDOR)."""
+
+    def __init__(self, inner: TempFileStore, session_id: str) -> None:
+        self._inner = inner
+        self._sid = session_id
+
+    @property
+    def raw(self) -> TempFileStore:
+        return self._inner
+
+    def save_pdf(self, *args, **kwargs):
+        kwargs["owner_session_id"] = self._sid
+        return self._inner.save_pdf(*args, **kwargs)
+
+    def save_asset(self, *args, **kwargs):
+        kwargs["owner_session_id"] = self._sid
+        return self._inner.save_asset(*args, **kwargs)
+
+    def save_image(self, *args, **kwargs):
+        kwargs["owner_session_id"] = self._sid
+        return self._inner.save_image(*args, **kwargs)
+
+    def get_record(self, file_id: str):
+        return self._inner.get_record(file_id, session_id=self._sid)
+
+    def read_bytes(self, file_id: str) -> bytes:
+        return self._inner.read_bytes(file_id, session_id=self._sid)
+
+    def get_asset_record(self, asset_id: str):
+        return self._inner.get_asset_record(asset_id, session_id=self._sid)
+
+    def read_asset(self, asset_id: str) -> bytes:
+        return self._inner.read_asset(asset_id, session_id=self._sid)
+
+    def get_image_record(self, image_id: str):
+        return self._inner.get_image_record(image_id, session_id=self._sid)
+
+    def read_image_bytes(self, image_id: str) -> bytes:
+        return self._inner.read_image_bytes(image_id, session_id=self._sid)
+
+    def delete_image(self, image_id: str) -> bool:
+        return self._inner.delete_image(image_id, session_id=self._sid)
+
+    def delete_session(self) -> int:
+        return self._inner.delete_session(self._sid)
+
+
+def _get_session_id(request: Request) -> str:
+    return getattr(request.state, "session_id", "default")
+
+
+def _get_store(request: Request) -> _SessionScopedStore:
+    return _SessionScopedStore(request.app.state.store, _get_session_id(request))
+
+
+def _check_turnstile(request: Request, body_token: str | None = None) -> None:
+    settings = request.app.state.settings
+    token = request.headers.get("x-turnstile-token") or body_token
+    verify_turnstile_token(
+        enabled=settings.turnstile_enabled,
+        secret_key=settings.turnstile_secret_key,
+        token=token,
+        client_ip=get_client_ip(request),
+    )
 
 
 async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
@@ -229,6 +338,24 @@ async def _read_upload_limited(upload: UploadFile, max_bytes: int) -> bytes:
     return b"".join(chunks)
 
 
+@router.get("/session")
+async def get_session_info(request: Request) -> Any:
+    """Bootstrap anonymous HttpOnly session, CSRF token, and non-sensitive config flags."""
+    settings = request.app.state.settings
+    return {
+        "csrf_token": getattr(request.state, "csrf_token", ""),
+        "turnstile_enabled": settings.turnstile_enabled,
+        "abuse_contact_email": settings.abuse_contact_email,
+    }
+
+
+@router.post("/files/delete_all")
+async def delete_session_files_now(request: Request) -> Any:
+    """Immediately delete all active PDF versions and assets for this session from disk."""
+    removed = _get_store(request).delete_session()
+    return {"deleted_count": removed}
+
+
 @router.post("/upload")
 async def upload_file(
     request: Request,
@@ -236,6 +363,7 @@ async def upload_file(
     allow_encrypted: bool = Query(default=False),
 ) -> Any:
     """Validate (size, magic bytes, fitz open) or convert supported file, and store by UUID."""
+    _check_turnstile(request)
     settings = request.app.state.settings
     store = _get_store(request)
 
@@ -395,6 +523,7 @@ async def edit_pdf(op: str, payload: EditRequest, request: Request) -> Any:
             size=payload.size,
             color=payload.color,
             align=payload.align or "left",
+            target_box=payload.target_box.model_dump() if payload.target_box is not None else None,
         )
     elif op == "add_textbox":
         if payload.page is None or payload.box is None or payload.text is None:
@@ -853,15 +982,18 @@ async def get_ocr_status(request: Request) -> Any:
 @router.post("/ocr/start")
 async def start_ocr_job(payload: OcrStartRequest, request: Request) -> Any:
     """Start a background Tesseract OCR job (max 30 pages, 200-300 DPI)."""
+    _check_turnstile(request, payload.turnstile_token)
     store = _get_store(request)
     manager = request.app.state.ocr_manager
     job = manager.start_job(
-        store,
+        store.raw,
         payload.file_id,
         language=payload.language,
         output_mode=payload.output_mode,
         dpi=payload.dpi,
         page_range=payload.page_range,
+        session_id=_get_session_id(request),
+        concurrency=request.app.state.concurrency_tracker,
     )
     return job.to_dict()
 
@@ -870,7 +1002,144 @@ async def start_ocr_job(payload: OcrStartRequest, request: Request) -> Any:
 async def get_ocr_job_status(job_id: str, request: Request) -> Any:
     """Poll background OCR job progress and results."""
     manager = request.app.state.ocr_manager
-    return manager.get_job(job_id).to_dict()
+    return manager.get_job(job_id, session_id=_get_session_id(request)).to_dict()
+
+
+@router.get("/fonts")
+async def get_available_fonts() -> Any:
+    """List bundled Noto fonts and supported script/language mappings."""
+    return {
+        "fonts": list_available_fonts(),
+        "languages": list_supported_languages(),
+    }
+
+
+@router.get("/fonts/{font_id}/file")
+async def download_font_file(font_id: str) -> Response:
+    """Serve a bundled Noto TTF font file for live browser typography preview."""
+    normalized = normalize_font_id(font_id)
+    fpath = get_font_file_path(normalized)
+    if fpath is None:
+        raise PdfOperationError(f"Font '{font_id}' is not bundled.", code="FONT_NOT_FOUND")
+    return Response(
+        content=fpath.read_bytes(),
+        media_type="font/ttf",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@router.get("/ai/status")
+async def get_ai_status(request: Request) -> Any:
+    """Return non-sensitive AI configuration readiness, model, consent notice, and language list."""
+    settings = request.app.state.settings
+    provider = request.app.state.ai_provider
+    configured = bool(provider.is_configured())
+    return {
+        "configured": configured,
+        "provider": provider.name,
+        "model": settings.gemini_model,
+        "consent_notice": AI_CONSENT_NOTICE,
+        "max_pages": MAX_TRANSLATE_PAGES,
+        "message": None if configured else UNCONFIGURED_MESSAGE,
+        "languages": list_supported_languages(),
+    }
+
+
+@router.post("/ai/translate/preview")
+async def preview_pdf_translation(payload: TranslatePreviewRequest, request: Request) -> Any:
+    """Translate a small preview sample of blocks before modifying the document."""
+    sid = _get_session_id(request)
+    store = _get_store(request)
+    provider = request.app.state.ai_provider
+    if provider.is_configured():
+        request.app.state.daily_quota.check_and_increment(sid)
+    pdf_bytes = store.read_bytes(payload.file_id)
+    samples = preview_translation(
+        pdf_bytes,
+        provider,
+        target_language=payload.target_language,
+        scope=payload.scope,
+        page_range=payload.page_range,
+        block_id=payload.block_id,
+        preserve_entities=payload.preserve_entities,
+    )
+    return {
+        "consent_notice": AI_CONSENT_NOTICE,
+        "target_language": payload.target_language,
+        "samples": samples,
+    }
+
+
+@router.post("/ai/translate/start")
+async def start_pdf_translation(payload: TranslateStartRequest, request: Request) -> Any:
+    """Launch a background PDF translation job (max 20 pages)."""
+    _check_turnstile(request, payload.turnstile_token)
+    sid = _get_session_id(request)
+    store = _get_store(request)
+    provider = request.app.state.ai_provider
+    manager = request.app.state.translate_manager
+    pdf_bytes = store.read_bytes(payload.file_id)
+    if provider.is_configured():
+        request.app.state.daily_quota.check_and_increment(sid)
+    job = manager.start_job(
+        file_id=payload.file_id,
+        pdf_bytes=pdf_bytes,
+        store=store.raw,
+        provider=provider,
+        target_language=payload.target_language,
+        scope=payload.scope,
+        page_range=payload.page_range,
+        block_id=payload.block_id,
+        mode=payload.mode,
+        preserve_entities=payload.preserve_entities,
+        session_id=sid,
+        concurrency=request.app.state.concurrency_tracker,
+    )
+    return job.to_dict()
+
+
+@router.get("/ai/translate/jobs/{job_id}")
+async def get_translation_job_status(job_id: str, request: Request) -> Any:
+    """Poll background translation job status, progress, and resulting file metadata."""
+    manager = request.app.state.translate_manager
+    return manager.get_job(job_id, session_id=_get_session_id(request)).to_dict()
+
+
+@router.post("/ai/translate/jobs/{job_id}/cancel")
+async def cancel_translation_job(job_id: str, request: Request) -> Any:
+    """Cooperatively cancel an in-flight translation job."""
+    manager = request.app.state.translate_manager
+    return manager.cancel_job(job_id, session_id=_get_session_id(request)).to_dict()
+
+
+@router.post("/ai/chat")
+async def chat_with_pdf(payload: ChatMessageRequest, request: Request) -> StreamingResponse:
+    """Stream SSE chat replies with retrieved PDF context and whitelisted tool proposals."""
+    _check_turnstile(request, payload.turnstile_token)
+    sid = _get_session_id(request)
+    store = _get_store(request)
+    provider = request.app.state.ai_provider
+    if not provider.is_configured():
+        raise AINotConfiguredError()
+    request.app.state.daily_quota.check_and_increment(sid)
+    pdf_bytes = store.read_bytes(payload.file_id)
+    if not payload.message or not payload.message.strip():
+        raise PdfOperationError("Chat message cannot be empty.")
+    stream = stream_chat_sse(
+        pdf_bytes=pdf_bytes,
+        provider=provider,
+        user_message=payload.message.strip(),
+        history=payload.history,
+        current_page=max(1, payload.current_page),
+    )
+    return StreamingResponse(
+        stream,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.get("/files/{file_id}/text_blocks")
@@ -1004,15 +1273,41 @@ async def export_pdf_pages_as_images(
     )
 
 
+@router.get("/files/{file_id}/download_url")
+async def create_signed_download_url(
+    file_id: str,
+    request: Request,
+    inline: bool = Query(default=False),
+) -> Any:
+    """Issue a short-lived HMAC-signed download URL scoped to the owning session."""
+    settings = request.app.state.settings
+    store = _get_store(request)
+    store.get_record(file_id)
+    expires_at = int(time.time()) + settings.download_url_ttl_seconds
+    sig = sign_download_params(file_id, expires_at, settings.session_secret)
+    inline_q = "&inline=true" if inline else ""
+    return {
+        "url": f"/api/download/{file_id}?exp={expires_at}&sig={sig}{inline_q}",
+        "expires_at": expires_at,
+    }
+
+
 @router.get("/download/{file_id}")
 async def download_file(
     file_id: str,
     request: Request,
     inline: bool = Query(default=False),
+    exp: str | None = Query(default=None),
+    sig: str | None = Query(default=None),
 ) -> Response:
-    """Stream the PDF associated with UUID `file_id`."""
-    store = _get_store(request)
-    pdf_bytes = store.read_bytes(file_id)
+    """Stream the PDF after verifying either short-lived signed parameters or session ownership."""
+    settings = request.app.state.settings
+    if exp is not None or sig is not None:
+        verify_download_params(file_id, exp, sig, settings.session_secret)
+        pdf_bytes = request.app.state.store.read_bytes(file_id)
+    else:
+        pdf_bytes = _get_store(request).read_bytes(file_id)
+
     disposition = "inline" if inline else "attachment"
     short_id = file_id.split("-")[0]
     return Response(
@@ -1028,6 +1323,11 @@ async def download_file(
 def register_exception_handlers(app: Any) -> None:
     """Attach consistent JSON exception handlers on the FastAPI app."""
     from fastapi.exceptions import HTTPException, RequestValidationError
+    from services.image_ops import (
+        ImageFeatureUnavailableError,
+        ImageOperationError,
+        ImageValidationError,
+    )
 
     @app.exception_handler(PdfValidationError)
     async def handle_pdf_validation(_request: Request, exc: PdfValidationError):
@@ -1037,6 +1337,40 @@ def register_exception_handlers(app: Any) -> None:
     @app.exception_handler(PdfOperationError)
     async def handle_pdf_operation(_request: Request, exc: PdfOperationError):
         return error_response(400, exc.code, exc.message)
+
+    @app.exception_handler(ImageValidationError)
+    async def handle_image_validation(_request: Request, exc: ImageValidationError):
+        status = 413 if exc.code == "FILE_TOO_LARGE" else 400
+        return error_response(status, exc.code, exc.message)
+
+    @app.exception_handler(ImageOperationError)
+    async def handle_image_operation(_request: Request, exc: ImageOperationError):
+        return error_response(400, exc.code, exc.message)
+
+    @app.exception_handler(ImageFeatureUnavailableError)
+    async def handle_image_unavailable(_request: Request, exc: ImageFeatureUnavailableError):
+        return error_response(501, exc.code, exc.message)
+
+    from services.photo.models import PhotoStudioError
+
+    @app.exception_handler(PhotoStudioError)
+    async def handle_photo_studio_error(_request: Request, exc: PhotoStudioError):
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={"error": {"code": exc.code, "message": exc.message, "details": exc.details}},
+        )
+
+    @app.exception_handler(SecurityError)
+    async def handle_security_error(_request: Request, exc: SecurityError):
+        return error_response(exc.status_code, exc.code, exc.message)
+
+    @app.exception_handler(AINotConfiguredError)
+    async def handle_ai_not_configured(_request: Request, exc: AINotConfiguredError):
+        return error_response(503, exc.code, exc.message)
+
+    @app.exception_handler(AIProviderError)
+    async def handle_ai_provider_error(_request: Request, exc: AIProviderError):
+        return error_response(502, exc.code, exc.message)
 
     @app.exception_handler(InvalidFileIdError)
     async def handle_invalid_id(_request: Request, exc: InvalidFileIdError):

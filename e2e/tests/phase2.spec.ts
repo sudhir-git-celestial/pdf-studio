@@ -61,9 +61,28 @@ test.describe('PDF Studio Phase 2 E2E (Text & Images)', () => {
     await page.getByTestId('save-text-block-btn').click();
     await expect(page.getByTestId('toast-alert')).toContainText(/updated text block/i);
 
-    // 3. Add Hindi Textbox
+    // 3. Add Hindi Textbox with real-time canvas drag positioning
     await page.getByText('Add Textbox (English / Hindi)').click();
     await page.getByTestId('add-textbox-input').fill('नमस्ते भारत');
+    if (!isMobile) {
+      const overlay = page.getByTestId('textbox-preview-overlay');
+      await expect(overlay).toBeVisible();
+      await expect(overlay).toContainText('नमस्ते भारत');
+      const beforeBox = await overlay.boundingBox();
+      expect(beforeBox).not.toBeNull();
+      if (beforeBox) {
+        await page.mouse.move(beforeBox.x + beforeBox.width / 2, beforeBox.y + beforeBox.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(beforeBox.x + beforeBox.width / 2 + 40, beforeBox.y + beforeBox.height / 2 + 50, { steps: 5 });
+        await page.mouse.up();
+        const afterBox = await overlay.boundingBox();
+        expect(afterBox).not.toBeNull();
+        if (afterBox) {
+          expect(afterBox.x).toBeGreaterThan(beforeBox.x + 20);
+          expect(afterBox.y).toBeGreaterThan(beforeBox.y + 30);
+        }
+      }
+    }
     await page.getByTestId('add-textbox-submit-btn').click();
     await expect(page.getByTestId('toast-alert')).toContainText(/added textbox/i);
 

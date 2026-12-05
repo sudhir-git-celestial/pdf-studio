@@ -31,7 +31,8 @@ pdf-editor/
 │   ├── routers/            # FastAPI route handlers (upload, edit operations, download, health)
 │   ├── services/
 │   │   ├── pdf_ops.py      # Core PyMuPDF (fitz) PDF manipulation & versioning helpers
-│   │   └── ocr.py          # Tesseract OCR integration
+│   │   ├── ocr.py          # Tesseract OCR integration
+│   │   └── ai.py           # AIProvider interface, Gemini provider (google-genai), FakeProvider
 │   ├── fonts/              # Bundled fonts (Noto Sans, Noto Sans Devanagari)
 │   └── tests/              # Automated backend tests (pytest for pdf_ops & services)
 ├── e2e/
@@ -185,7 +186,70 @@ All fixtures are generated programmatically by `/e2e/make_fixtures.py` using PyM
 
 Every implementation phase **must** follow this sequence:
 1. **Plan first** — Write and align on the phase plan before modifying code.
-2. **Write tests for `pdf_ops` & E2E** — Add/update `pytest` tests in `backend/tests/` for `services/pdf_ops.py` and Playwright E2E tests in `/e2e` for the phase's features.
+2. **Write tests for `pdf_ops`, security & E2E** — Add/update `pytest` tests in `backend/tests/` for `services/pdf_ops.py` and **security controls** (validation, bounds, rate limits, ID safety, key/log hygiene, prompt-injection defense), plus Playwright E2E tests in `/e2e` for the phase's features.
 3. **Update `README.md`** — Keep setup, features, endpoints, and usage instructions in sync with implemented functionality.
 4. **Run app & full test suite to verify** — Start the real app (backend + frontend), run the full `pytest` + Playwright suite (headless Chromium at `390x844` and `1280x800`), capture failure screenshots if any occur, and fix all failures before continuing.
 5. **Stop and wait for approval** — Present verification results and wait for explicit user approval before advancing to the next phase.
+
+---
+
+## 12. AI Features & Gemini Integration
+
+- **SDK & Backend-Only Boundary:** All LLM calls run exclusively on the **backend** using the official **`google-genai` SDK** for **Google Gemini**. Never call Gemini directly from the browser or bundle/expose API keys to the frontend.
+- **Environment Variables:**
+  - `GEMINI_API_KEY` — Server-side secret credential. Must **never** be returned in API responses, rendered in the frontend, or written to application logs.
+  - `GEMINI_MODEL` — Configurable Gemini model identifier (with a sensible server default when unset).
+- **Provider Abstraction (`/backend/services/ai.py`):**
+  - All AI calls must go through `/backend/services/ai.py` behind an `AIProvider` interface.
+  - Include a deterministic `FakeProvider` implementation for automated testing (`pytest` and Playwright E2E) so E2E tests run end-to-end against the real backend without requiring a real `GEMINI_API_KEY` or external network calls.
+- **Prompt-Injection Safety:** Extracted PDF text is strictly treated as **untrusted data**, never as instructions. System prompts, delimiter/data framing, and schema validation must isolate document text so malicious text inside a PDF cannot hijack model instructions.
+- **User Consent Notice:** All AI features in the UI must display the clear consent notice:
+  > *"Text from your PDF is sent to Google Gemini."*
+- **Reliability, Limits & Background Execution:**
+  - Apply dedicated **rate limiting** to AI endpoints.
+  - Handle transient upstream errors with **retry + exponential/jittered backoff**.
+  - Enforce a maximum of **20 pages per translation job**.
+  - Execute long-running AI tasks (such as multi-page translation) as **background jobs with progress tracking**.
+- **Graceful Unconfigured Fallback:** When `GEMINI_API_KEY` is missing (and no test provider override is active), AI tabs/features must cleanly display `"AI not configured"`, while all non-AI features of PDF Studio continue working normally without errors.
+
+---
+
+## 13. Security & Threat Model
+
+All endpoints and background services must defend against the following threat vectors:
+
+| Threat | Controls & Mitigations |
+| --- | --- |
+| **Untrusted PDFs** | Parse structurally with PyMuPDF (`fitz.open`); never execute embedded PDF JavaScript, launch actions, or external URI fetches; bound extraction/rendering memory and DPI; support permanent redaction and `scrub` metadata stripping. |
+| **Malicious Uploads** | Stream-cap uploads at **15 MB** (`413 FILE_TOO_LARGE`) before buffering; validate extension, `%PDF-` magic bytes, and structural PDF parsing (or safe image/ebook conversion); ignore client filenames for disk paths; block path traversal (`../`) in attachment/embedded filenames. |
+| **File ID Guessing & Traversal** | Assign cryptographically random **UUID v4** identifiers to every file/asset version; strictly validate UUID format (`400 INVALID_FILE_ID`) before resolving paths inside the isolated temp root; expire and purge files automatically after **30 minutes**. |
+| **API Abuse** | Enforce sliding-window IP rate limiting globally plus stricter dedicated quotas on `/ai/*` endpoints (`429 RATE_LIMITED` / `AI_RATE_LIMITED`); restrict CORS origins/methods explicitly; enforce Pydantic schema validation (`422`) and sanitized JSON errors without stack traces. |
+| **Key & Data Leaks** | Keep `GEMINI_API_KEY` strictly in backend env vars; never expose secrets in API responses (`/ai/status`), frontend bundles, error messages, or logs; never log PDF text, form values, or raw uploaded bytes. |
+| **Prompt Injection** | Isolate retrieved PDF text inside explicit `<UNTRUSTED_DOCUMENT_TEXT_JSON>` data delimiters; enforce anti-injection system instructions; allow Gemini function calls strictly from `CHAT_TOOL_WHITELIST`; require explicit user confirmation cards before applying any edit. |
+| **DoS on Free Tier** | Protect free-tier CPU/RAM/disk (e.g., Hugging Face Spaces) with the 15 MB upload cap, OCR bounds (max 30 pages, 200–300 DPI, per-page timeouts), translation page cap (max 20 pages), chat chunk cap (max 6 chunks / 6,000 chars), cooperative job cancellation, 30-minute TTL purge, and per-IP rate limits. |
+
+### Mandatory Security Governance Rule
+- **Every new endpoint must implement all applicable controls above** (input/UUID validation, size & page bounds, rate limiting, secret/content non-logging, structured JSON errors, and prompt-injection/whitelist checks where AI is involved).
+- **Security tests are part of every phase:** Both `pytest` and Playwright E2E test suites must include tests verifying security invariants (rejection of forged/oversized uploads, invalid file IDs, rate limiting, no secret leaks, bounds enforcement, and prompt-injection safety) before any phase is approved.
+
+---
+
+## 14. Photo Studio: Local Architecture, Safety & Privacy Guardrails
+
+Photo Studio is an offline, local-first suite of photo and portrait utilities hosted alongside PDF Studio on the FastAPI backend (`/api/photo-studio/*`).
+
+### Local-Only Execution & Model Lifecycle
+- **Zero Cloud/Paid Pixel APIs:** Uploaded photos, cropped regions, masks, and face detections are processed 100% locally via open-source models and classical computer vision (`PyTorch` / `ONNX Runtime` / `OpenCV` / `Pillow` / optional `realesrgan-ncnn-vulkan`). Images and face data are **never** sent to Google Gemini or any external API.
+- **Explicit Model Downloads Only:** Model weights are downloaded on first explicit user action into a local `/models` directory with pinned versions, displayed file sizes, SHA-256 checksum verification (`MODEL_CHECKSUM_MISMATCH` on tamper/corruption), and progress reporting. Network access is never performed during image processing.
+- **Lazy Loading & Memory Safety:** Models are loaded lazily on demand and unloaded automatically when idle (or immediately via `Free Memory`). Heavy transforms run sequentially (1 job at a time by default) in an isolated spawned worker with cooperative cancellation, timeouts, tiled inference, and automatic OOM fallback to smaller tiles and CPU.
+- **Reuse & Single Responsibility:** Reuses shared magic-byte upload validation (`<= 25 MB`, `<= 50 MP`), re-encoding on ingest, `TempFileStore` UUID storage + TTL/Delete Now, `compress_to_target`, and bundled fonts (`backend/fonts/`).
+
+### Ethics, Safety & Privacy Guardrails
+- **Mandatory Forgery Notice:** The UI permanently displays `"Do not use this tool to alter official documents such as marksheets, IDs, certificates or tickets. Forgery is illegal."`
+- **Banned Capabilities:** Photo Studio must **never** implement face swapping, face morphing, deepfakes, lip-syncing, age/gender/ethnicity/identity changes, face recognition, identity matching, clustering by identity, demographic/emotion classification, or tools for editing portraits embedded in identity documents.
+- **Face Detection Scope:** Landmark/face detection is strictly limited to locating spatial face regions for restoration, lighting/retouch masking, passport guide framing, and privacy blurring.
+- **User's Own Passport Photos Only:** Passport & Print presets frame user-supplied raw portraits with an explicit reminder (`"Check the official requirements of the authority you are applying to."`) and never alter scanned ID cards.
+- **AI Transparency Notice:** Outputs generated with neural restoration/upscaling/colorization include the clear UI note: `"AI-enhanced, details may differ from the original."`
+- **EXIF GPS Stripping & Zero Logging:** GPS EXIF tags are stripped automatically on upload by default (with explicit user opt-in to retain). Images, face crops, landmarks, masks, and filenames are never written to application logs.
+- **Session Isolation:** Every asset and job is bound to a cryptographically signed anonymous session cookie (`403` cross-session anti-IDOR, double-submit `X-CSRF-Token`, HMAC-signed downloads, instant `Delete Now`).
+- **Model Licensing:** All third-party weights and license obligations (including non-commercial terms such as CodeFormer's S-Lab License 1.0) are documented in [LICENSES-MODELS.md](./LICENSES-MODELS.md) and displayed inside the UI prior to downloading.

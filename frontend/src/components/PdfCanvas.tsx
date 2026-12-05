@@ -23,7 +23,64 @@ import type {
   PageMeta,
   PageSearchResult,
   TextBlockItem,
+  TextOverlayPreviewDraft,
 } from '../types';
+
+function startNormBoxDrag(
+  e: React.PointerEvent,
+  startBox: NormalizedRect,
+  cssWidth: number,
+  cssHeight: number,
+  onChange: (next: NormalizedRect) => void,
+) {
+  e.stopPropagation();
+  e.preventDefault();
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const onMove = (ev: PointerEvent) => {
+    const dx = (ev.clientX - startX) / Math.max(1, cssWidth);
+    const dy = (ev.clientY - startY) / Math.max(1, cssHeight);
+    onChange({
+      ...startBox,
+      x: Math.min(1 - startBox.width, Math.max(0, startBox.x + dx)),
+      y: Math.min(1 - startBox.height, Math.max(0, startBox.y + dy)),
+    });
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+}
+
+function startNormBoxResize(
+  e: React.PointerEvent,
+  startBox: NormalizedRect,
+  cssWidth: number,
+  cssHeight: number,
+  onChange: (next: NormalizedRect) => void,
+) {
+  e.stopPropagation();
+  e.preventDefault();
+  const startX = e.clientX;
+  const startY = e.clientY;
+  const onMove = (ev: PointerEvent) => {
+    const dw = (ev.clientX - startX) / Math.max(1, cssWidth);
+    const dh = (ev.clientY - startY) / Math.max(1, cssHeight);
+    onChange({
+      ...startBox,
+      width: Math.min(1 - startBox.x, Math.max(0.05, startBox.width + dw)),
+      height: Math.min(1 - startBox.y, Math.max(0.03, startBox.height + dh)),
+    });
+  };
+  const onUp = () => {
+    window.removeEventListener('pointermove', onMove);
+    window.removeEventListener('pointerup', onUp);
+  };
+  window.addEventListener('pointermove', onMove);
+  window.addEventListener('pointerup', onUp);
+}
 
 interface PageCanvasProps {
   pdfDoc: PDFDocumentProxy;
@@ -40,14 +97,20 @@ interface PageCanvasProps {
   clickToEditActive: boolean;
   pageTextBlocks: TextBlockItem[];
   selectedTextBlock: TextBlockItem | null;
+  selectedBlockTargetBox: NormalizedRect | null;
+  selectedBlockPreview: TextOverlayPreviewDraft | null;
+  activeTab: string;
   textboxPlacementMode: boolean;
   textboxBox: NormalizedRect;
+  textboxDraft: TextOverlayPreviewDraft | null;
   imageDraft: ImagePlacementDraft | null;
   inkDrawMode: boolean;
   inkStrokes: Array<Array<[number, number]>>;
   onAddInkStroke: (stroke: Array<[number, number]>) => void;
   onCropBoxChange: (box: CropBox) => void;
   onSelectTextBlock: (block: TextBlockItem) => void;
+  onSelectedBlockTargetBoxChange: (box: NormalizedRect) => void;
+  onTextboxBoxChange: (box: NormalizedRect) => void;
   onImageDraftChange: (draft: ImagePlacementDraft) => void;
   onSelectPage: (pageNumber: number) => void;
   registerPageRef: (pageNumber: number, el: HTMLDivElement | null) => void;
@@ -68,14 +131,20 @@ const PageCanvas = memo(function PageCanvas({
   clickToEditActive,
   pageTextBlocks,
   selectedTextBlock,
+  selectedBlockTargetBox,
+  selectedBlockPreview,
+  activeTab,
   textboxPlacementMode,
   textboxBox,
+  textboxDraft,
   imageDraft,
   inkDrawMode,
   inkStrokes,
   onAddInkStroke,
   onCropBoxChange,
   onSelectTextBlock,
+  onSelectedBlockTargetBoxChange,
+  onTextboxBoxChange,
   onImageDraftChange,
   onSelectPage,
   registerPageRef,
@@ -107,19 +176,25 @@ const PageCanvas = memo(function PageCanvas({
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) {
-            setInView(true);
-          }
+          setInView(entry.isIntersecting);
         }
       },
-      { rootMargin: '450px 0px' },
+      { rootMargin: '550px 0px' },
     );
     observer.observe(el);
     return () => observer.disconnect();
   }, []);
 
   useEffect(() => {
-    if (!inView) return;
+    if (!inView) {
+      const c = canvasRef.current;
+      if (c && (c.width > 0 || c.height > 0)) {
+        c.width = 0;
+        c.height = 0;
+      }
+      setSharpLoaded(false);
+      return;
+    }
     let cancelled = false;
     let activeTask: { cancel: () => void; promise: Promise<void> } | null = null;
     setSharpLoaded(false);
@@ -328,52 +403,175 @@ const PageCanvas = memo(function PageCanvas({
         </Box>
       )}
 
-      {/* Textbox placement preview overlay */}
-      {textboxPlacementMode && isSelected && (
-        <Box
-          data-testid="textbox-preview-overlay"
-          sx={{
-            position: 'absolute',
-            left: `${textboxBox.x * 100}%`,
-            top: `${textboxBox.y * 100}%`,
-            width: `${textboxBox.width * 100}%`,
-            height: `${textboxBox.height * 100}%`,
-            border: '2px dashed #059669',
-            bgcolor: 'rgba(16, 185, 129, 0.1)',
-            zIndex: 3,
-            pointerEvents: 'none',
-          }}
-        />
-      )}
+      {/* Draggable & resizable selected Click-to-Edit block overlay */}
+      {clickToEditActive &&
+        selectedTextBlock &&
+        selectedTextBlock.page === pageNumber &&
+        selectedBlockTargetBox && (
+          <>
+            {(Math.abs(selectedBlockTargetBox.x - selectedTextBlock.bbox.x) > 0.002 ||
+              Math.abs(selectedBlockTargetBox.y - selectedTextBlock.bbox.y) > 0.002) && (
+              <Box
+                sx={{
+                  position: 'absolute',
+                  left: `${selectedTextBlock.bbox.x * 100}%`,
+                  top: `${selectedTextBlock.bbox.y * 100}%`,
+                  width: `${selectedTextBlock.bbox.width * 100}%`,
+                  height: `${selectedTextBlock.bbox.height * 100}%`,
+                  bgcolor: 'rgba(255, 255, 255, 0.85)',
+                  border: '1px dashed #94a3b8',
+                  zIndex: 3,
+                  pointerEvents: 'none',
+                }}
+              />
+            )}
+            <Box
+              data-testid="selected-block-drag-overlay"
+              onPointerDown={(e) =>
+                startNormBoxDrag(
+                  e,
+                  selectedBlockTargetBox,
+                  cssWidth,
+                  cssHeight,
+                  onSelectedBlockTargetBoxChange,
+                )
+              }
+              sx={{
+                position: 'absolute',
+                left: `${selectedBlockTargetBox.x * 100}%`,
+                top: `${selectedBlockTargetBox.y * 100}%`,
+                width: `${selectedBlockTargetBox.width * 100}%`,
+                minHeight: `${selectedBlockTargetBox.height * 100}%`,
+                border: '2px solid #2563eb',
+                bgcolor: 'rgba(255, 255, 255, 0.92)',
+                boxShadow: 3,
+                zIndex: 4,
+                cursor: 'move',
+                touchAction: 'none',
+                userSelect: 'none',
+                px: 0.25,
+                overflow: 'visible',
+              }}
+            >
+              <Typography
+                component="div"
+                sx={{
+                  fontFamily: selectedBlockPreview?.fontFamily || "'Noto Sans', sans-serif",
+                  fontSize: `${Math.max(8, (selectedBlockPreview?.size || selectedTextBlock.size || 12) * effectiveScale)}px`,
+                  color: selectedBlockPreview?.color || selectedTextBlock.color || '#111827',
+                  textAlign: (selectedBlockPreview?.align || selectedTextBlock.align || 'left') as
+                    | 'left'
+                    | 'center'
+                    | 'right'
+                    | 'justify',
+                  direction: selectedBlockPreview?.rtl ? 'rtl' : 'ltr',
+                  lineHeight: 1.22,
+                  whiteSpace: 'pre-wrap',
+                  wordBreak: 'break-word',
+                  pointerEvents: 'none',
+                }}
+              >
+                {selectedBlockPreview?.text ?? selectedTextBlock.text}
+              </Typography>
+              <Box
+                data-testid="selected-block-resize-handle"
+                onPointerDown={(e) =>
+                  startNormBoxResize(
+                    e,
+                    selectedBlockTargetBox,
+                    cssWidth,
+                    cssHeight,
+                    onSelectedBlockTargetBoxChange,
+                  )
+                }
+                sx={{
+                  position: 'absolute',
+                  right: -6,
+                  bottom: -6,
+                  width: 14,
+                  height: 14,
+                  borderRadius: '50%',
+                  bgcolor: '#2563eb',
+                  border: '2px solid #ffffff',
+                  cursor: 'nwse-resize',
+                  touchAction: 'none',
+                }}
+              />
+            </Box>
+          </>
+        )}
+
+      {/* Real-time draggable & resizable Add Textbox WYSIWYG overlay */}
+      {isSelected &&
+        activeTab === 'text' &&
+        (textboxPlacementMode || Boolean(textboxDraft?.text.trim())) && (
+          <Box
+            data-testid="textbox-preview-overlay"
+            onPointerDown={(e) =>
+              startNormBoxDrag(e, textboxBox, cssWidth, cssHeight, onTextboxBoxChange)
+            }
+            sx={{
+              position: 'absolute',
+              left: `${textboxBox.x * 100}%`,
+              top: `${textboxBox.y * 100}%`,
+              width: `${textboxBox.width * 100}%`,
+              minHeight: `${textboxBox.height * 100}%`,
+              border: '2px dashed #059669',
+              bgcolor: 'rgba(255, 255, 255, 0.82)',
+              boxShadow: 2,
+              zIndex: 4,
+              cursor: 'move',
+              touchAction: 'none',
+              userSelect: 'none',
+              p: 0.5,
+            }}
+          >
+            <Typography
+              component="div"
+              sx={{
+                fontFamily: textboxDraft?.fontFamily || "'Noto Sans', sans-serif",
+                fontSize: `${Math.max(8, (textboxDraft?.size || 14) * effectiveScale)}px`,
+                color: textboxDraft?.color || '#111827',
+                textAlign: (textboxDraft?.align || 'left') as 'left' | 'center' | 'right' | 'justify',
+                direction: textboxDraft?.rtl ? 'rtl' : 'ltr',
+                lineHeight: 1.24,
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                pointerEvents: 'none',
+              }}
+            >
+              {textboxDraft?.text?.trim() ? textboxDraft.text : 'Drag to position added text'}
+            </Typography>
+            <Box
+              data-testid="textbox-resize-handle"
+              onPointerDown={(e) =>
+                startNormBoxResize(e, textboxBox, cssWidth, cssHeight, onTextboxBoxChange)
+              }
+              sx={{
+                position: 'absolute',
+                right: -6,
+                bottom: -6,
+                width: 14,
+                height: 14,
+                borderRadius: '50%',
+                bgcolor: '#059669',
+                border: '2px solid #ffffff',
+                cursor: 'nwse-resize',
+                touchAction: 'none',
+              }}
+            />
+          </Box>
+        )}
 
       {/* Draggable & resizable image placement overlay */}
       {imageDraft && imageDraft.page === pageNumber && (
         <Box
           data-testid="image-draft-overlay"
-          onPointerDown={(e) => {
-            e.stopPropagation();
-            const startX = e.clientX;
-            const startY = e.clientY;
-            const startBox = { ...imageDraft.box };
-            const onMove = (ev: PointerEvent) => {
-              const dx = (ev.clientX - startX) / cssWidth;
-              const dy = (ev.clientY - startY) / cssHeight;
-              onImageDraftChange({
-                ...imageDraft,
-                box: {
-                  ...startBox,
-                  x: Math.min(1 - startBox.width, Math.max(0, startBox.x + dx)),
-                  y: Math.min(1 - startBox.height, Math.max(0, startBox.y + dy)),
-                },
-              });
-            };
-            const onUp = () => {
-              window.removeEventListener('pointermove', onMove);
-              window.removeEventListener('pointerup', onUp);
-            };
-            window.addEventListener('pointermove', onMove);
-            window.addEventListener('pointerup', onUp);
-          }}
+          onPointerDown={(e) =>
+            startNormBoxDrag(e, imageDraft.box, cssWidth, cssHeight, (nextBox) =>
+              onImageDraftChange({ ...imageDraft, box: nextBox }),
+            )
+          }
           sx={{
             position: 'absolute',
             left: `${imageDraft.box.x * 100}%`,
@@ -395,30 +593,11 @@ const PageCanvas = memo(function PageCanvas({
           />
           <Box
             data-testid="image-resize-handle"
-            onPointerDown={(e) => {
-              e.stopPropagation();
-              const startX = e.clientX;
-              const startY = e.clientY;
-              const startBox = { ...imageDraft.box };
-              const onMove = (ev: PointerEvent) => {
-                const dw = (ev.clientX - startX) / cssWidth;
-                const dh = (ev.clientY - startY) / cssHeight;
-                onImageDraftChange({
-                  ...imageDraft,
-                  box: {
-                    ...startBox,
-                    width: Math.min(1 - startBox.x, Math.max(0.05, startBox.width + dw)),
-                    height: Math.min(1 - startBox.y, Math.max(0.05, startBox.height + dh)),
-                  },
-                });
-              };
-              const onUp = () => {
-                window.removeEventListener('pointermove', onMove);
-                window.removeEventListener('pointerup', onUp);
-              };
-              window.addEventListener('pointermove', onMove);
-              window.addEventListener('pointerup', onUp);
-            }}
+            onPointerDown={(e) =>
+              startNormBoxResize(e, imageDraft.box, cssWidth, cssHeight, (nextBox) =>
+                onImageDraftChange({ ...imageDraft, box: nextBox }),
+              )
+            }
             sx={{
               position: 'absolute',
               right: -6,
@@ -538,10 +717,14 @@ export function PdfCanvas({
   const activeMatchGlobalIndex = useEditorStore((s) => s.activeMatchGlobalIndex);
   const cropMode = useEditorStore((s) => s.cropMode);
   const cropBox = useEditorStore((s) => s.cropBox);
+  const activeTab = useEditorStore((s) => s.activeTab);
   const clickToEditActive = useEditorStore((s) => s.clickToEditActive);
   const selectedTextBlock = useEditorStore((s) => s.selectedTextBlock);
+  const selectedBlockTargetBox = useEditorStore((s) => s.selectedBlockTargetBox);
+  const selectedBlockPreview = useEditorStore((s) => s.selectedBlockPreview);
   const textboxPlacementMode = useEditorStore((s) => s.textboxPlacementMode);
   const textboxBox = useEditorStore((s) => s.textboxBox);
+  const textboxDraft = useEditorStore((s) => s.textboxDraft);
   const imageDraft = useEditorStore((s) => s.imageDraft);
   const inkDrawMode = useEditorStore((s) => s.inkDrawMode);
   const inkStrokes = useEditorStore((s) => s.inkStrokes);
@@ -551,6 +734,8 @@ export function PdfCanvas({
   const setZoomMode = useEditorStore((s) => s.setZoomMode);
   const rotateView = useEditorStore((s) => s.rotateView);
   const setCropBox = useEditorStore((s) => s.setCropBox);
+  const setSelectedBlockTargetBox = useEditorStore((s) => s.setSelectedBlockTargetBox);
+  const setTextboxBox = useEditorStore((s) => s.setTextboxBox);
   const setImageDraft = useEditorStore((s) => s.setImageDraft);
   const addInkStroke = useEditorStore((s) => s.addInkStroke);
 
@@ -796,14 +981,20 @@ export function PdfCanvas({
                 clickToEditActive={clickToEditActive}
                 pageTextBlocks={textBlocks.filter((b) => b.page === meta.page_number)}
                 selectedTextBlock={selectedTextBlock}
+                selectedBlockTargetBox={selectedBlockTargetBox}
+                selectedBlockPreview={selectedBlockPreview}
+                activeTab={activeTab}
                 textboxPlacementMode={textboxPlacementMode}
                 textboxBox={textboxBox}
+                textboxDraft={textboxDraft}
                 imageDraft={imageDraft}
                 inkDrawMode={inkDrawMode}
                 inkStrokes={inkStrokes}
                 onAddInkStroke={addInkStroke}
                 onCropBoxChange={setCropBox}
                 onSelectTextBlock={onSelectTextBlock}
+                onSelectedBlockTargetBoxChange={setSelectedBlockTargetBox}
+                onTextboxBoxChange={setTextboxBox}
                 onImageDraftChange={setImageDraft}
                 onSelectPage={setSelectedPage}
                 registerPageRef={registerPageRef}

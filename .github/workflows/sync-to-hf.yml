@@ -1,0 +1,30 @@
+name: Sync to Hugging Face Space
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    branches: [main]
+    types: [completed]
+  workflow_dispatch:
+
+jobs:
+  sync-hf:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Push repository to Hugging Face Space
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_USERNAME: ${{ vars.HF_USERNAME }}
+          HF_SPACE: ${{ vars.HF_SPACE }}
+        run: |
+          set +x
+          if [ -z "$HF_TOKEN" ] || [ -z "$HF_USERNAME" ] || [ -z "$HF_SPACE" ]; then
+            echo "Missing HF_TOKEN secret or HF_USERNAME / HF_SPACE repository variables."
+            exit 1
+          fi
+          git -c credential.helper='!f() { printf "username=hf\npassword=%s\n" "$HF_TOKEN"; }; f' \
+            push --force "https://huggingface.co/spaces/${HF_USERNAME}/${HF_SPACE}" HEAD:refs/heads/main

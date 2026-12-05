@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import csv
+import html
 import io
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,16 @@ import openpyxl
 from PIL import Image
 import pymupdf as fitz
 
-FONTS_DIR = Path(__file__).resolve().parents[1] / "fonts"
+from services.fonts import (
+    FONTS_BY_ID,
+    FONTS_DIR,
+    build_htmlbox_font_css,
+    contains_rtl_script,
+    detect_script_font_for_text,
+    get_font_file_path,
+    normalize_font_id,
+)
+
 NOTO_SANS_REGULAR = FONTS_DIR / "NotoSans-Regular.ttf"
 NOTO_SANS_BOLD = FONTS_DIR / "NotoSans-Bold.ttf"
 NOTO_DEV_REGULAR = FONTS_DIR / "NotoSansDevanagari-Regular.ttf"
@@ -34,6 +45,18 @@ SUPPORTED_UPLOAD_EXTENSIONS = (
 )
 
 PDF_MAGIC_PREFIX = b"%PDF-"
+MAX_UPLOAD_PAGES = 300
+MAX_PAGE_DIMENSION_PT = 14400.0
+MAX_RENDER_DPI = 600
+MAX_RENDER_PIXELS = 40_000_000
+
+
+def sanitize_filename(filename: str | None, fallback: str = "file.pdf") -> str:
+    """Strip directory traversal components, null bytes, and control chars from client filenames."""
+    raw = (filename or "").replace("\x00", "").replace("\\", "/")
+    base = Path(raw).name.strip().lstrip(".")
+    cleaned = "".join(ch for ch in base if ch.isalnum() or ch in ("-", "_", ".", " "))
+    return cleaned[:140] or fallback
 
 
 class PdfValidationError(Exception):
@@ -80,9 +103,25 @@ def validate_pdf_bytes(data: bytes, allow_encrypted: bool = False) -> None:
                     "PDF document contains zero pages.",
                     code="EMPTY_PDF",
                 )
+            if doc.page_count > MAX_UPLOAD_PAGES:
+                raise PdfValidationError(
+                    f"PDF exceeds maximum allowed page limit of {MAX_UPLOAD_PAGES} pages.",
+                    code="TOO_MANY_PAGES",
+                )
             if not locked:
-                # Touch first page to verify xref/page tree integrity
-                _ = doc[0].rect
+                # Verify page tree integrity and guard against absurd/bomb page dimensions
+                for page_idx in range(doc.page_count):
+                    r = doc[page_idx].rect
+                    if (
+                        r.width <= 0
+                        or r.height <= 0
+                        or r.width > MAX_PAGE_DIMENSION_PT
+                        or r.height > MAX_PAGE_DIMENSION_PT
+                    ):
+                        raise PdfValidationError(
+                            f"Page {page_idx + 1} dimensions exceed safe maximum limits.",
+                            code="PAGE_TOO_LARGE",
+                        )
     except PdfValidationError:
         raise
     except Exception as exc:
@@ -122,9 +161,14 @@ def ingest_upload(
             code="UNSUPPORTED_FORMAT",
         )
 
-    if ext == "pdf":
-        validate_pdf_bytes(data, allow_encrypted=allow_encrypted)
-        return data, None
+    try:
+        doc_bytes = data
+        if ext == "pdf":
+            validate_pdf_bytes(doc_bytes, allow_encrypted=allow_encrypted)
+            doc_bytes, _stripped = sanitize_active_content(doc_bytes)
+            return doc_bytes, None
+    except PdfValidationError:
+        raise
 
     # Convert XPS, EPUB, CBZ, or image into PDF via PyMuPDF
     filetype = "jpeg" if ext == "jpg" else ("tiff" if ext == "tif" else ext)
@@ -145,7 +189,88 @@ def ingest_upload(
         ) from exc
 
     validate_pdf_bytes(pdf_bytes)
+    pdf_bytes, _stripped = sanitize_active_content(pdf_bytes)
     return pdf_bytes, ext
+
+
+def sanitize_active_content(pdf_bytes: bytes) -> tuple[bytes, dict[str, int]]:
+    """Disable/strip PDF JavaScript, OpenAction, Additional Actions, Launch, and RichMedia."""
+    counts = {"js_removed": 0, "launch_removed": 0, "actions_removed": 0}
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        locked = doc.is_encrypted and not doc.authenticate("")
+        if locked:
+            return pdf_bytes, counts
+
+        cat_xref = doc.pdf_catalog()
+        for key in ("OpenAction", "AA"):
+            val = doc.xref_get_key(cat_xref, key)
+            if val and val[0] != "null":
+                doc.xref_set_key(cat_xref, key, "null")
+                counts["actions_removed"] += 1
+
+        names_ref = doc.xref_get_key(cat_xref, "Names")
+        if names_ref and names_ref[0] == "xref":
+            names_xref = int(names_ref[1].split()[0])
+            js_ref = doc.xref_get_key(names_xref, "JavaScript")
+            if js_ref and js_ref[0] != "null":
+                doc.xref_set_key(names_xref, "JavaScript", "null")
+                counts["js_removed"] += 1
+
+        for page in doc:
+            aa = doc.xref_get_key(page.xref, "AA")
+            if aa and aa[0] != "null":
+                doc.xref_set_key(page.xref, "AA", "null")
+                counts["actions_removed"] += 1
+            for annot in page.annots() or []:
+                ax = annot.xref
+                if ax > 0:
+                    aaa = doc.xref_get_key(ax, "AA")
+                    if aaa and aaa[0] != "null":
+                        doc.xref_set_key(ax, "AA", "null")
+                        counts["actions_removed"] += 1
+                    sub = doc.xref_get_key(ax, "Subtype")
+                    if sub and "RichMedia" in sub[1]:
+                        doc.xref_set_key(ax, "A", "null")
+                        counts["actions_removed"] += 1
+
+        # Scan xrefs for /S /JavaScript or /S /Launch action dictionaries and neutralize them
+        for xref in range(1, doc.xref_length()):
+            try:
+                if doc.xref_is_stream(xref):
+                    continue
+                obj_str = doc.xref_object(xref, compressed=False)
+                if "/JavaScript" in obj_str or "/JS " in obj_str or "/JS(" in obj_str or "/JS<" in obj_str:
+                    s_type = doc.xref_get_key(xref, "S")
+                    if s_type and "JavaScript" in s_type[1]:
+                        doc.xref_set_key(xref, "S", "null")
+                        doc.xref_set_key(xref, "JS", "null")
+                        counts["js_removed"] += 1
+                if "/Launch" in obj_str:
+                    s_type = doc.xref_get_key(xref, "S")
+                    if s_type and "Launch" in s_type[1]:
+                        doc.xref_set_key(xref, "S", "null")
+                        doc.xref_set_key(xref, "F", "null")
+                        counts["launch_removed"] += 1
+            except Exception:
+                continue
+
+        # Scrub document-level JS objects while leaving clean text/forms/embedded-files inspectable
+        doc.scrub(
+            attached_files=False,
+            clean_pages=False,
+            embedded_files=False,
+            hidden_text=False,
+            javascript=True,
+            metadata=False,
+            redactions=False,
+            remove_links=False,
+            reset_fields=False,
+            reset_responses=False,
+            thumbnails=False,
+        )
+        if sum(counts.values()) > 0:
+            return _save_doc_bytes(doc), counts
+        return pdf_bytes, counts
 
 
 def inspect_pdf_safe(pdf_bytes: bytes) -> dict[str, Any]:
@@ -483,29 +608,13 @@ def _int_to_hex(color_int: int | None) -> str:
 
 
 def _normalize_font_choice(font_name: str | None) -> str:
-    if not font_name:
-        return "noto-sans"
-    low = font_name.lower()
-    if "devanagari" in low or "kohinoor" in low or "notodev" in low:
-        return "noto-sans-devanagari"
-    if "times" in low or "serif" in low or low == "tiro":
-        return "times"
-    if "cour" in low or "mono" in low:
-        return "cour"
-    if "bold" in low or low in ("hebo", "noto-sans-bold"):
-        return "noto-sans-bold" if "noto" in low else "hebo"
-    if "helv" in low:
-        return "helv"
-    return "noto-sans"
+    return normalize_font_id(font_name)
 
 
 def _load_font_obj(font_key: str) -> fitz.Font:
-    if font_key == "noto-sans-devanagari" and NOTO_DEV_REGULAR.exists():
-        return fitz.Font(fontfile=str(NOTO_DEV_REGULAR))
-    if font_key == "noto-sans-bold" and NOTO_SANS_BOLD.exists():
-        return fitz.Font(fontfile=str(NOTO_SANS_BOLD))
-    if font_key == "noto-sans" and NOTO_SANS_REGULAR.exists():
-        return fitz.Font(fontfile=str(NOTO_SANS_REGULAR))
+    fpath = get_font_file_path(font_key)
+    if fpath is not None:
+        return fitz.Font(fontfile=str(fpath))
     if font_key in ("helv", "hebo", "times", "cour"):
         return fitz.Font(font_key)
     if NOTO_SANS_REGULAR.exists():
@@ -514,21 +623,157 @@ def _load_font_obj(font_key: str) -> fitz.Font:
 
 
 def _register_page_font(page: fitz.Page, font_key: str) -> str:
-    if font_key == "noto-sans-devanagari" and NOTO_DEV_REGULAR.exists():
-        page.insert_font(fontname="notodev", fontfile=str(NOTO_DEV_REGULAR))
-        return "notodev"
-    if font_key == "noto-sans-bold" and NOTO_SANS_BOLD.exists():
-        page.insert_font(fontname="notosansb", fontfile=str(NOTO_SANS_BOLD))
-        return "notosansb"
-    if font_key == "noto-sans" and NOTO_SANS_REGULAR.exists():
-        page.insert_font(fontname="notosans", fontfile=str(NOTO_SANS_REGULAR))
-        return "notosans"
+    fpath = get_font_file_path(font_key)
+    if fpath is not None:
+        short_name = f"pdf_{font_key.replace('-', '_')}"
+        page.insert_font(fontname=short_name, fontfile=str(fpath))
+        return short_name
     if font_key in ("helv", "hebo", "times", "cour"):
         return font_key
     if NOTO_SANS_REGULAR.exists():
-        page.insert_font(fontname="notosans", fontfile=str(NOTO_SANS_REGULAR))
-        return "notosans"
+        page.insert_font(fontname="pdf_noto_sans", fontfile=str(NOTO_SANS_REGULAR))
+        return "pdf_noto_sans"
     return "helv"
+
+
+@lru_cache(maxsize=1)
+def _get_htmlbox_archive() -> fitz.Archive:
+    return fitz.Archive(str(FONTS_DIR))
+
+
+@lru_cache(maxsize=1)
+def _get_htmlbox_css() -> str:
+    return build_htmlbox_font_css()
+
+
+def insert_htmlbox_fit(
+    page: fitz.Page,
+    rect: fitz.Rect,
+    text: str,
+    *,
+    font_id: str = "noto-sans",
+    fontsize: float = 12.0,
+    color_hex: str = "#111827",
+    align: str = "left",
+    rtl: bool = False,
+    allow_expand: bool = True,
+) -> tuple[float, float]:
+    """Insert text into `rect` via PyMuPDF `insert_htmlbox`, auto-shrinking to fit with RTL support."""
+    if not text or not text.strip():
+        return (0.0, 1.0)
+    resolved_id = normalize_font_id(font_id)
+    if resolved_id in ("noto-sans", "helv", "times", "cour"):
+        detected = detect_script_font_for_text(text, preferred_font=resolved_id)
+        if detected != resolved_id:
+            resolved_id = detected
+
+    spec = FONTS_BY_ID.get(resolved_id) or FONTS_BY_ID.get("noto-sans")
+    css_family = spec.css_family if spec else "PdfNotoSans"
+    is_rtl = rtl or (spec.rtl if spec else False) or contains_rtl_script(text)
+
+    align_key = align.lower() if align and align.lower() in ("left", "center", "right", "justify") else "left"
+    if is_rtl and align_key == "left":
+        align_key = "right"
+
+    safe_size = max(5.0, min(96.0, float(fontsize)))
+    if allow_expand:
+        fit_rect = fitz.Rect(
+            rect.x0,
+            rect.y0,
+            min(page.rect.x1 - 4, max(rect.x1, rect.x0 + 60)),
+            min(page.rect.y1 - 4, max(rect.y1 + 4, rect.y0 + safe_size * 1.45)),
+        )
+    else:
+        fit_rect = fitz.Rect(
+            rect.x0,
+            rect.y0,
+            min(page.rect.x1 - 4, max(rect.x1, rect.x0 + 20)),
+            min(page.rect.y1 - 4, max(rect.y1, rect.y0 + 10)),
+        )
+
+    # LTR TrueType scripts (Indic, Latin, Cyrillic, Greek, Thai) preserve clean ToUnicode CMaps via insert_textbox + auto-shrink
+    if not is_rtl and resolved_id not in ("noto-sans-sc", "noto-sans-jp", "noto-sans-kr"):
+        rgb = _hex_to_rgb(color_hex)
+        align_code = _ALIGN_MAP.get(align_key, fitz.TEXT_ALIGN_LEFT)
+        if _contains_devanagari(text) and _contains_latin_alpha(text):
+            _insert_mixed_text(
+                page,
+                fit_rect,
+                text,
+                latin_font_key="noto-sans",
+                fontsize=max(6.0, safe_size * 0.85),
+                color_rgb=rgb,
+                align=align_key if align_key != "justify" else "left",
+                allow_expand=allow_expand,
+            )
+            return (0.0, 0.85)
+        reg_font = _register_page_font(page, resolved_id)
+        for factor in (1.0, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52, 0.44, 0.36, 0.28, 0.22, 0.16):
+            attempt_size = max(4.0, safe_size * factor)
+            rc = page.insert_textbox(
+                fit_rect,
+                text,
+                fontname=reg_font,
+                fontsize=attempt_size,
+                color=rgb,
+                align=align_code,
+            )
+            if rc >= 0:
+                return (float(rc), factor)
+        if allow_expand:
+            expanded = fitz.Rect(
+                fit_rect.x0,
+                fit_rect.y0,
+                min(page.rect.x1 - 4, max(fit_rect.x1, fit_rect.x0 + 160)),
+                min(page.rect.y1 - 4, max(fit_rect.y1 + safe_size * 2.5, fit_rect.y0 + safe_size * 4)),
+            )
+            rc = page.insert_textbox(
+                expanded,
+                text,
+                fontname=reg_font,
+                fontsize=max(5.0, safe_size * 0.65),
+                color=rgb,
+                align=align_code,
+            )
+            return (float(rc), 0.65)
+        return (0.0, 0.28)
+
+    # RTL (Arabic/Urdu/Hebrew) and CJK use PyMuPDF insert_htmlbox for HarfBuzz shaping & subset OTF support
+    escaped_html = "<br/>".join(html.escape(line) for line in text.splitlines())
+    dir_attr = ' dir="rtl"' if is_rtl else ""
+    rtl_css = "direction: rtl; unicode-bidi: plaintext; " if is_rtl else ""
+    box_html = (
+        f'<div{dir_attr} style="font-family: \'{css_family}\', \'PdfNotoSans\'; '
+        f"font-size: {safe_size:.1f}pt; color: {color_hex or '#111827'}; "
+        f'text-align: {align_key}; line-height: 1.2; margin: 0; padding: 0; {rtl_css}">'
+        f"{escaped_html}</div>"
+    )
+
+    css = _get_htmlbox_css()
+    archive = _get_htmlbox_archive()
+    spare, scale = page.insert_htmlbox(
+        fit_rect,
+        box_html,
+        css=css,
+        scale_low=0.15 if not allow_expand else 0.25,
+        archive=archive,
+    )
+    if spare < 0 and allow_expand:
+        # If very dense box still overflowed at 0.25 scale, give vertical room downward safely
+        expanded = fitz.Rect(
+            fit_rect.x0,
+            fit_rect.y0,
+            fit_rect.x1,
+            min(page.rect.y1 - 4, max(fit_rect.y1 + safe_size * 2.5, fit_rect.y0 + safe_size * 4)),
+        )
+        spare, scale = page.insert_htmlbox(
+            expanded,
+            box_html,
+            css=css,
+            scale_low=0.15,
+            archive=archive,
+        )
+    return spare, scale
 
 
 def _split_script_runs(text: str) -> list[tuple[str, bool]]:
@@ -551,6 +796,41 @@ def _split_script_runs(text: str) -> list[tuple[str, bool]]:
     return runs
 
 
+def _measure_mixed_width(
+    text: str,
+    latin_font: fitz.Font,
+    dev_font: fitz.Font,
+    fontsize: float,
+) -> float:
+    return sum(
+        (dev_font if is_dev else latin_font).text_length(seg, fontsize=fontsize)
+        for seg, is_dev in _split_script_runs(text)
+    )
+
+
+def _wrap_mixed_lines(
+    text: str,
+    latin_font: fitz.Font,
+    dev_font: fitz.Font,
+    fontsize: float,
+    max_width: float,
+) -> list[str]:
+    avail_w = max(12.0, max_width)
+    wrapped: list[str] = []
+    for raw_line in text.splitlines() or [""]:
+        words = raw_line.split(" ")
+        cur = ""
+        for w in words:
+            cand = w if not cur else f"{cur} {w}"
+            if _measure_mixed_width(cand, latin_font, dev_font, fontsize) <= avail_w or not cur:
+                cur = cand
+            else:
+                wrapped.append(cur)
+                cur = w
+        wrapped.append(cur)
+    return wrapped
+
+
 def _insert_mixed_text(
     page: fitz.Page,
     rect: fitz.Rect,
@@ -560,17 +840,48 @@ def _insert_mixed_text(
     fontsize: float,
     color_rgb: tuple[float, float, float],
     align: str,
+    allow_expand: bool = True,
 ) -> None:
     latin_font = _load_font_obj(latin_font_key)
     dev_font = _load_font_obj("noto-sans-devanagari")
-    tw = fitz.TextWriter(page.rect)
-    line_height = fontsize * 1.25
-    y = rect.y0 + fontsize
+    max_w = max(12.0, float(rect.width))
+    max_y = page.rect.y1 - 4.0 if allow_expand else min(page.rect.y1 - 4.0, float(rect.y1))
 
-    for raw_line in text.splitlines() or [""]:
-        runs = _split_script_runs(raw_line)
+    factors = (
+        (1.0,)
+        if allow_expand
+        else (1.0, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52, 0.44, 0.36, 0.28, 0.22, 0.16)
+    )
+    chosen_sz = max(4.0, float(fontsize))
+    chosen_lines = text.splitlines() or [""]
+
+    for factor in factors:
+        sz = max(4.0, float(fontsize) * factor)
+        lines = _wrap_mixed_lines(text, latin_font, dev_font, sz, max_w)
+        line_h = sz * 1.28
+        max_line_w = max(
+            (_measure_mixed_width(ln, latin_font, dev_font, sz) for ln in lines),
+            default=0.0,
+        )
+        needed_h = len(lines) * line_h
+        chosen_sz = sz
+        chosen_lines = lines
+        if allow_expand or (
+            max_line_w <= max_w + 1.5
+            and (rect.y0 + needed_h <= max_y + 1.5)
+        ):
+            break
+
+    tw = fitz.TextWriter(page.rect)
+    line_height = chosen_sz * 1.28
+    y = rect.y0 + chosen_sz
+
+    for line_str in chosen_lines:
+        if y > max_y + 1.0:
+            break
+        runs = _split_script_runs(line_str)
         total_w = sum(
-            (dev_font if is_dev else latin_font).text_length(seg, fontsize=fontsize)
+            (dev_font if is_dev else latin_font).text_length(seg, fontsize=chosen_sz)
             for seg, is_dev in runs
         )
         if align == "center":
@@ -582,11 +893,9 @@ def _insert_mixed_text(
 
         for seg, is_dev in runs:
             f = dev_font if is_dev else latin_font
-            tw.append((x, y), seg, font=f, fontsize=fontsize)
-            x += f.text_length(seg, fontsize=fontsize)
+            tw.append((x, y), seg, font=f, fontsize=chosen_sz)
+            x += f.text_length(seg, fontsize=chosen_sz)
         y += line_height
-        if y > page.rect.y1 - 4:
-            break
 
     tw.write_text(page, color=color_rgb)
 
@@ -600,6 +909,7 @@ def _insert_text_smart(
     fontsize: float = 12.0,
     color_hex: str | None = None,
     align: str = "left",
+    allow_expand: bool = True,
 ) -> None:
     """Insert text into `rect` with automatic Noto Sans Devanagari fallback for Hindi."""
     if not text:
@@ -623,21 +933,47 @@ def _insert_text_smart(
             fontsize=size,
             color_rgb=rgb,
             align=align_key,
+            allow_expand=allow_expand,
         )
         return
 
-    chosen_key = "noto-sans-devanagari" if has_dev else font_key
+    chosen_key = detect_script_font_for_text(text, preferred_font=font_key)
+    if chosen_key != "noto-sans-devanagari" and (
+        chosen_key not in ("noto-sans", "noto-sans-bold", "helv", "hebo", "times", "cour")
+        or contains_rtl_script(text)
+    ):
+        insert_htmlbox_fit(
+            page,
+            rect,
+            text,
+            font_id=chosen_key,
+            fontsize=size,
+            color_hex=color_hex or "#111827",
+            align=align_key,
+            allow_expand=allow_expand,
+        )
+        return
+
     registered_name = _register_page_font(page, chosen_key)
 
-    rc = page.insert_textbox(
-        rect,
-        text,
-        fontname=registered_name,
-        fontsize=size,
-        color=rgb,
-        align=align_code,
+    factors = (
+        (1.0,)
+        if allow_expand
+        else (1.0, 0.92, 0.84, 0.76, 0.68, 0.60, 0.52, 0.44, 0.36, 0.28, 0.22, 0.16)
     )
-    if rc < 0:
+    for factor in factors:
+        attempt_sz = max(4.0, size * factor)
+        rc = page.insert_textbox(
+            rect,
+            text,
+            fontname=registered_name,
+            fontsize=attempt_sz,
+            color=rgb,
+            align=align_code,
+        )
+        if rc >= 0:
+            return
+    if allow_expand:
         expanded = fitz.Rect(
             rect.x0,
             rect.y0,
@@ -713,8 +1049,53 @@ def _find_matching_span_style(page: fitz.Page, target_rect: fitz.Rect) -> tuple[
     return best_style
 
 
+def _split_line_segments(line: dict[str, Any]) -> list[dict[str, Any]]:
+    """Split a PyMuPDF dict line into horizontally contiguous segments across wide column gaps."""
+    raw_spans = [s for s in line.get("spans", []) if s.get("text", "").strip()]
+    if not raw_spans:
+        return []
+    raw_spans.sort(key=lambda s: float(s["bbox"][0]))
+
+    groups: list[list[dict[str, Any]]] = [[raw_spans[0]]]
+    for span in raw_spans[1:]:
+        prev = groups[-1][-1]
+        prev_size = float(prev.get("size") or 12.0)
+        gap = float(span["bbox"][0]) - float(prev["bbox"][2])
+        if gap > max(16.0, prev_size * 1.65):
+            groups.append([span])
+        else:
+            groups[-1].append(span)
+
+    segments: list[dict[str, Any]] = []
+    for grp in groups:
+        rect = fitz.Rect(grp[0]["bbox"])
+        parts: list[str] = []
+        for idx, sp in enumerate(grp):
+            sr = fitz.Rect(sp["bbox"])
+            if idx > 0:
+                prev_sr = fitz.Rect(grp[idx - 1]["bbox"])
+                if sr.x0 - prev_sr.x1 > max(1.5, float(sp.get("size") or 12.0) * 0.18) and parts and not parts[-1].endswith(" "):
+                    parts.append(" ")
+            rect |= sr
+            parts.append(str(sp.get("text") or ""))
+        txt = "".join(parts).strip()
+        if not txt:
+            continue
+        first = grp[0]
+        segments.append(
+            {
+                "rect": rect,
+                "text": txt,
+                "font": str(first.get("font") or "noto-sans"),
+                "size": float(first.get("size") or 12.0),
+                "color": _int_to_hex(first.get("color")),
+            }
+        )
+    return segments
+
+
 def get_text_blocks(pdf_bytes: bytes, page: int | None = None) -> list[dict[str, Any]]:
-    """Extract clickable text blocks with normalized bounding boxes and style metadata."""
+    """Extract clickable text blocks with normalized bounding boxes, splitting distinct columns cleanly."""
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
         page_nums = (
             _validate_page_numbers([page], doc.page_count)
@@ -725,43 +1106,233 @@ def get_text_blocks(pdf_bytes: bytes, page: int | None = None) -> list[dict[str,
         for pno in page_nums:
             page_obj = doc[pno - 1]
             tdict = page_obj.get_text("dict")
+            page_w = max(1.0, float(page_obj.rect.width))
+
             for idx, blk in enumerate(tdict.get("blocks", [])):
                 if blk.get("type") != 0:
                     continue
-                lines_text: list[str] = []
-                first_font = "noto-sans"
-                first_size = 12.0
-                first_color = "#111827"
-                found_span = False
+                segments: list[dict[str, Any]] = []
                 for line in blk.get("lines", []):
-                    span_parts: list[str] = []
-                    for span in line.get("spans", []):
-                        txt = span.get("text", "")
-                        if txt and not found_span:
-                            first_font = str(span.get("font") or "noto-sans")
-                            first_size = round(float(span.get("size") or 12.0), 1)
-                            first_color = _int_to_hex(span.get("color"))
-                            found_span = True
-                        span_parts.append(txt)
-                    line_str = "".join(span_parts).strip()
-                    if line_str:
-                        lines_text.append(line_str)
-                combined = "\n".join(lines_text).strip()
-                if not combined:
+                    segments.extend(_split_line_segments(line))
+                if not segments:
                     continue
-                bbox = fitz.Rect(blk["bbox"])
-                blocks_out.append(
-                    {
-                        "block_id": f"p{pno}-b{idx}",
-                        "page": pno,
-                        "bbox": _rect_to_normalized_box(page_obj, bbox),
-                        "text": combined,
-                        "font": first_font,
-                        "size": first_size,
-                        "color": first_color,
-                    }
-                )
+
+                # Cluster segments that actually belong to the same vertical column/paragraph,
+                # rather than merging side-by-side form fields or table columns into one newline block.
+                sub_clusters: list[dict[str, Any]] = []
+                for seg in segments:
+                    sr: fitz.Rect = seg["rect"]
+                    sz = max(6.0, float(seg["size"]))
+                    matched_cluster = None
+                    for cl in reversed(sub_clusters):
+                        cr: fitz.Rect = cl["rect"]
+                        last_sr: fitz.Rect = cl["last_rect"]
+                        same_row_band = abs(((sr.y0 + sr.y1) / 2.0) - ((last_sr.y0 + last_sr.y1) / 2.0)) <= max(4.0, sz * 0.5)
+                        if same_row_band:
+                            # Side-by-side at same Y with horizontal gap -> separate column cell
+                            if sr.x0 - last_sr.x1 > max(16.0, sz * 1.65) or last_sr.x0 - sr.x1 > max(16.0, sz * 1.65):
+                                continue
+                        vertical_gap = sr.y0 - cr.y1
+                        horiz_overlap = min(sr.x1, cr.x1) - max(sr.x0, cr.x0)
+                        aligned_left = abs(sr.x0 - cr.x0) <= max(18.0, sz * 1.8)
+                        if vertical_gap <= max(14.0, sz * 1.6) and (horiz_overlap > 0 or aligned_left):
+                            matched_cluster = cl
+                            break
+                    if matched_cluster is None:
+                        sub_clusters.append(
+                            {
+                                "rect": fitz.Rect(sr),
+                                "last_rect": fitz.Rect(sr),
+                                "lines": [seg["text"]],
+                                "font": seg["font"],
+                                "size": round(float(seg["size"]), 1),
+                                "color": seg["color"],
+                            }
+                        )
+                    else:
+                        matched_cluster["rect"] |= sr
+                        matched_cluster["last_rect"] = fitz.Rect(sr)
+                        matched_cluster["lines"].append(seg["text"])
+
+                for sub_idx, cl in enumerate(sub_clusters):
+                    combined = "\n".join(cl["lines"]).strip()
+                    if not combined:
+                        continue
+                    bbox = cl["rect"]
+                    blk_center = (bbox.x0 + bbox.x1) / 2.0
+                    if abs(blk_center - page_w / 2.0) <= page_w * 0.06 and bbox.x0 > page_w * 0.15 and (page_w - bbox.x1) > page_w * 0.15:
+                        inferred_align = "center"
+                    elif bbox.x0 > page_w * 0.55 and (page_w - bbox.x1) < page_w * 0.12:
+                        inferred_align = "right"
+                    else:
+                        inferred_align = "left"
+                    block_id = f"p{pno}-b{idx}" if len(sub_clusters) == 1 else f"p{pno}-b{idx}-{sub_idx}"
+                    blocks_out.append(
+                        {
+                            "block_id": block_id,
+                            "page": pno,
+                            "bbox": _rect_to_normalized_box(page_obj, bbox),
+                            "text": combined,
+                            "font": cl["font"],
+                            "size": cl["size"],
+                            "color": cl["color"],
+                            "align": inferred_align,
+                        }
+                    )
         return blocks_out
+
+
+def _collect_page_lines(page_obj: fitz.Page) -> list[dict[str, Any]]:
+    """Collect horizontally separated line segment bounding boxes and primary styles on a page."""
+    lines_out: list[dict[str, Any]] = []
+    tdict = page_obj.get_text("dict")
+    for blk in tdict.get("blocks", []):
+        if blk.get("type") != 0:
+            continue
+        for line in blk.get("lines", []):
+            lines_out.extend(_split_line_segments(line))
+    return lines_out
+
+
+def _measure_needed_text_height(
+    text: str,
+    width: float,
+    fontsize: float,
+    font_name: str | None = None,
+) -> float:
+    """Measure exact rendered paragraph height in PDF points inside `width` using PyMuPDF."""
+    if not text or not text.strip():
+        return fontsize * 1.3 + 4.0
+    avail_w = max(24.0, float(width))
+    font_key = _normalize_font_choice(font_name)
+
+    if _contains_devanagari(text) and _contains_latin_alpha(text):
+        latin_key = "noto-sans" if font_key == "noto-sans-devanagari" else font_key
+        lines = _wrap_mixed_lines(
+            text,
+            _load_font_obj(latin_key),
+            _load_font_obj("noto-sans-devanagari"),
+            fontsize,
+            avail_w,
+        )
+        return max(1, len(lines)) * fontsize * 1.30 + 4.0
+
+    chosen_key = detect_script_font_for_text(text, preferred_font=font_key)
+    probe_h = 1900.0
+    try:
+        with fitz.open() as tmp_doc:
+            tmp_page = tmp_doc.new_page(width=max(595.0, avail_w + 40.0), height=probe_h + 40.0)
+            if chosen_key != "noto-sans-devanagari" and (
+                chosen_key not in ("noto-sans", "noto-sans-bold", "helv", "hebo", "times", "cour")
+                or contains_rtl_script(text)
+            ):
+                spare, _ = insert_htmlbox_fit(
+                    tmp_page,
+                    fitz.Rect(10.0, 10.0, 10.0 + avail_w, 10.0 + probe_h),
+                    text,
+                    font_id=chosen_key,
+                    fontsize=fontsize,
+                    allow_expand=False,
+                )
+                if spare >= 0:
+                    return max(fontsize * 1.3, (probe_h - spare)) + 4.0
+            else:
+                reg = _register_page_font(tmp_page, chosen_key)
+                rc = tmp_page.insert_textbox(
+                    fitz.Rect(10.0, 10.0, 10.0 + avail_w, 10.0 + probe_h),
+                    text,
+                    fontname=reg,
+                    fontsize=fontsize,
+                )
+                if rc >= 0:
+                    return max(fontsize * 1.3, (probe_h - rc)) + 4.0
+    except Exception:
+        pass
+
+    font_obj = _load_font_obj("noto-sans-devanagari" if _contains_devanagari(text) else font_key)
+    line_count = 0
+    for para in text.splitlines() or [""]:
+        words = para.split(" ")
+        cur = ""
+        for word in words:
+            cand = word if not cur else f"{cur} {word}"
+            if font_obj.text_length(cand, fontsize=fontsize) <= avail_w or not cur:
+                cur = cand
+            else:
+                line_count += 1
+                cur = word
+        line_count += 1
+    return max(1, line_count) * fontsize * 1.36 + 4.0
+
+
+def _reinsert_shifted_line(
+    page_obj: fitz.Page,
+    line: dict[str, Any],
+    dx: float,
+    dy: float,
+    *,
+    sibling_lines: list[dict[str, Any]] | None = None,
+) -> None:
+    """Re-insert a previously redacted single line shifted by `(dx, dy)` without wrapping into lower rows."""
+    orig_r = line["rect"]
+    sz = max(5.0, float(line["size"]))
+    new_x0 = max(page_obj.rect.x0 + 2.0, orig_r.x0 + dx)
+    new_y0 = max(page_obj.rect.y0 + 2.0, orig_r.y0 + dy)
+
+    # Bound right edge before any sibling line on the same shifted horizontal band
+    max_x1 = page_obj.rect.x1 - 6.0
+    if sibling_lines:
+        line_ymid = (orig_r.y0 + orig_r.y1) / 2.0
+        right_sibs = [
+            sib["rect"].x0 + dx - 3.0
+            for sib in sibling_lines
+            if sib is not line
+            and sib["rect"].x0 >= orig_r.x1 - 2.0
+            and abs(((sib["rect"].y0 + sib["rect"].y1) / 2.0) - line_ymid) <= max(4.0, orig_r.height * 0.55)
+        ]
+        if right_sibs:
+            max_x1 = min(max_x1, max(new_x0 + 16.0, min(right_sibs)))
+
+    # Give shifted single line extra width up to `max_x1` so Noto fonts never wrap onto line 2
+    font_key = _normalize_font_choice(line["font"])
+    chosen_key = detect_script_font_for_text(line["text"], preferred_font=font_key)
+    avail_w = max(16.0, max_x1 - new_x0)
+    fit_sz = sz
+    if not (_contains_devanagari(line["text"]) and _contains_latin_alpha(line["text"])):
+        try:
+            f_obj = _load_font_obj(chosen_key)
+            needed_line_w = f_obj.text_length(line["text"], fontsize=sz)
+            if needed_line_w > avail_w - 2.0 and needed_line_w > 0:
+                fit_sz = max(5.0, sz * ((avail_w - 2.0) / needed_line_w))
+        except Exception:
+            pass
+
+    target_x1 = min(max_x1, max(orig_r.x1 + dx + 36.0, max_x1 if not sibling_lines else max_x1))
+    # Cap height strictly above the nearest shifted line directly below
+    max_y1 = min(page_obj.rect.y1 - 4.0, new_y0 + max(orig_r.height, sz * 1.45) + 2.0)
+    if sibling_lines:
+        below_sibs = [
+            sib["rect"].y0 + dy - 1.5
+            for sib in sibling_lines
+            if sib is not line
+            and sib["rect"].y0 > orig_r.y0 + max(3.0, orig_r.height * 0.45)
+            and sib["rect"].x0 < target_x1
+            and (sib["rect"].x1 + dx) > new_x0
+        ]
+        if below_sibs:
+            max_y1 = min(max_y1, max(new_y0 + 9.0, min(below_sibs)))
+
+    new_r = fitz.Rect(new_x0, new_y0, max(new_x0 + 16.0, target_x1), max(new_y0 + 9.0, max_y1))
+    _insert_text_smart(
+        page_obj,
+        new_r,
+        line["text"],
+        font_name=line["font"],
+        fontsize=fit_sz,
+        color_hex=line["color"],
+        align="left",
+        allow_expand=False,
+    )
 
 
 def search_and_replace_text(
@@ -771,7 +1342,7 @@ def search_and_replace_text(
     pages: list[int] | None = None,
     case_sensitive: bool = False,
 ) -> tuple[bytes, int]:
-    """Find `search_text`, redact occurrences, and insert `replace_text` matching font/size/color."""
+    """Find `search_text`, redact occurrences, adjust horizontal room if needed, and insert `replace_text`."""
     if not search_text:
         raise PdfOperationError("Search text must not be empty.")
 
@@ -802,11 +1373,13 @@ def search_and_replace_text(
                 continue
 
             for r, _, _, _ in matched_items:
-                redact_rect = fitz.Rect(r.x0, r.y0 + 0.5, r.x1, max(r.y0 + 2, r.y1 - 0.5))
+                redact_rect = fitz.Rect(r.x0, r.y0 + 0.8, r.x1, max(r.y0 + 2, r.y1 - 0.8))
                 page_obj.add_redact_annot(redact_rect, fill=(1, 1, 1))
 
             page_obj.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
 
+            # Process bottom-to-top / right-to-left so horizontal line shifts remain isolated cleanly
+            matched_items.sort(key=lambda item: (-round(item[0].y0, 1), -item[0].x0))
             for r, font_name, span_size, color_hex in matched_items:
                 if replace_text:
                     font_key = _normalize_font_choice(font_name)
@@ -814,12 +1387,126 @@ def search_and_replace_text(
                         font_obj = _load_font_obj("noto-sans-devanagari")
                     else:
                         font_obj = _load_font_obj(font_key)
-                    needed_w = font_obj.text_length(replace_text, fontsize=span_size) + 6
+                    exact_w = font_obj.text_length(replace_text, fontsize=span_size)
+                    needed_w = exact_w + 1.5
+
+                    # Inspect remaining lines on same band & immediately below to prevent any overlap
+                    remaining_lines = _collect_page_lines(page_obj)
+                    r_ymid = (r.y0 + r.y1) / 2.0
+                    same_line_right = sorted(
+                        (
+                            ln
+                            for ln in remaining_lines
+                            if ln["rect"].x0 >= r.x1 - 2.0
+                            and abs(((ln["rect"].y0 + ln["rect"].y1) / 2.0) - r_ymid) <= max(4.0, r.height * 0.55)
+                        ),
+                        key=lambda ln: ln["rect"].x0,
+                    )
+
+                    max_x1 = page_obj.rect.x1 - 8.0
+                    insert_x1 = min(max_x1, max(r.x1 + 2.0, r.x0 + needed_w + 2.0))
+                    if same_line_right:
+                        first_right_x0 = same_line_right[0]["rect"].x0
+                        avail_slot = first_right_x0 - r.x0
+                        if exact_w <= avail_slot - 0.5:
+                            # Fits cleanly in existing slot without moving right-hand text or columns
+                            insert_x1 = min(max_x1, first_right_x0 - 0.5)
+                        else:
+                            # Only shift the contiguous trailing text group (stop before separate right columns)
+                            contiguous_right: list[dict[str, Any]] = []
+                            prev_x1 = r.x1
+                            column_wall_x0 = max_x1
+                            gap_limit = max(16.0, span_size * 1.8)
+                            for ln in same_line_right:
+                                if ln["rect"].x0 - prev_x1 > gap_limit and (contiguous_right or (ln["rect"].x0 - r.x0) > exact_w + 4.0):
+                                    column_wall_x0 = ln["rect"].x0 - 4.0
+                                    break
+                                contiguous_right.append(ln)
+                                prev_x1 = ln["rect"].x1
+
+                            overlap_x = (r.x0 + exact_w + 3.0) - first_right_x0
+                            if contiguous_right and overlap_x > 0:
+                                last_right_x1 = max(ln["rect"].x1 for ln in contiguous_right)
+                                shift_x = overlap_x + 2.0
+                                if last_right_x1 + shift_x <= column_wall_x0:
+                                    for ln in contiguous_right:
+                                        lr = ln["rect"]
+                                        page_obj.add_redact_annot(
+                                            fitz.Rect(lr.x0, lr.y0 + 0.5, lr.x1, max(lr.y0 + 2, lr.y1 - 0.5)),
+                                            fill=(1, 1, 1),
+                                        )
+                                    page_obj.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+                                    for ln in contiguous_right:
+                                        _reinsert_shifted_line(
+                                            page_obj,
+                                            ln,
+                                            shift_x,
+                                            0.0,
+                                            sibling_lines=same_line_right,
+                                        )
+                                    insert_x1 = min(column_wall_x0, r.x0 + needed_w + 2.0)
+                                else:
+                                    insert_x1 = max(r.x0 + 16.0, first_right_x0 - 2.0)
+                            else:
+                                insert_x1 = max(r.x0 + 16.0, min(column_wall_x0, first_right_x0 - 2.0))
+
+                    below_lines = [
+                        ln
+                        for ln in remaining_lines
+                        if ln["rect"].y0 >= r.y0 + max(4.0, r.height * 0.45)
+                        and ln["rect"].x0 < insert_x1
+                        and ln["rect"].x1 > r.x0
+                    ]
+                    if below_lines:
+                        nearest_below = min(ln["rect"].y0 for ln in below_lines)
+                        needed_h = _measure_needed_text_height(
+                            replace_text,
+                            width=insert_x1 - r.x0,
+                            fontsize=span_size,
+                            font_name=font_name,
+                        )
+                        avail_h = (nearest_below - 2.0) - max(page_obj.rect.y0, r.y0 - 1.2)
+                        if needed_h > avail_h and not same_line_right:
+                            # If replacement wraps vertically in a standalone column, push lower lines down cleanly
+                            all_below = [
+                                ln
+                                for ln in remaining_lines
+                                if ln["rect"].y0 >= r.y0 + max(4.0, r.height * 0.45)
+                            ]
+                            max_below_y1 = max(ln["rect"].y1 for ln in all_below)
+                            shift_y = min(
+                                (needed_h - avail_h) + 3.0,
+                                max(0.0, (page_obj.rect.y1 - 8.0) - max_below_y1),
+                            )
+                            if shift_y > 2.0:
+                                for ln in all_below:
+                                    lr = ln["rect"]
+                                    page_obj.add_redact_annot(
+                                        fitz.Rect(lr.x0, lr.y0 + 0.5, lr.x1, max(lr.y0 + 2, lr.y1 - 0.5)),
+                                        fill=(1, 1, 1),
+                                    )
+                                page_obj.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+                                for ln in all_below:
+                                    _reinsert_shifted_line(
+                                        page_obj,
+                                        ln,
+                                        0.0,
+                                        shift_y,
+                                        sibling_lines=all_below,
+                                    )
+                                max_y1 = max(r.y0 + 10.0, nearest_below + shift_y - 2.0)
+                            else:
+                                max_y1 = max(r.y0 + 10.0, nearest_below - 2.0)
+                        else:
+                            max_y1 = max(r.y0 + 10.0, nearest_below - 2.0)
+                    else:
+                        max_y1 = min(page_obj.rect.y1 - 4.0, r.y1 + span_size * 0.5)
+
                     insert_rect = fitz.Rect(
                         r.x0,
-                        max(page_obj.rect.y0, r.y0 - 1.5),
-                        min(page_obj.rect.x1 - 8, max(r.x1 + 2, r.x0 + needed_w)),
-                        min(page_obj.rect.y1 - 4, r.y1 + span_size * 0.5),
+                        r.y0,
+                        insert_x1,
+                        max_y1,
                     )
                     _insert_text_smart(
                         page_obj,
@@ -829,6 +1516,7 @@ def search_and_replace_text(
                         fontsize=span_size,
                         color_hex=color_hex,
                         align="left",
+                        allow_expand=False,
                     )
                 total_replacements += 1
 
@@ -847,34 +1535,167 @@ def edit_text_block(
     size: float | None = None,
     color: str | None = None,
     align: str = "left",
+    target_box: dict[str, float] | None = None,
 ) -> bytes:
-    """Redact an existing text block at normalized `box` and write `new_text` cleanly."""
+    """Redact an existing text block at normalized `box`, adjust space if needed, and render at `target_box` (or `box`) without overlap."""
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
         _validate_page_numbers([page], doc.page_count)
         page_obj = doc[page - 1]
-        rect = _normalized_box_to_rect(page_obj, box)
-        orig_font, orig_size, orig_color = _find_matching_span_style(page_obj, rect)
+        orig_rect = _normalized_box_to_rect(page_obj, box)
+        rect = _normalized_box_to_rect(page_obj, target_box) if target_box is not None else orig_rect
+        orig_font, orig_size, orig_color = _find_matching_span_style(page_obj, orig_rect)
 
-        redact_rect = fitz.Rect(rect.x0, rect.y0, rect.x1, rect.y1)
+        redact_rect = fitz.Rect(
+            orig_rect.x0,
+            orig_rect.y0 + 0.5,
+            orig_rect.x1,
+            max(orig_rect.y0 + 2, orig_rect.y1 - 0.5),
+        )
         page_obj.add_redact_annot(redact_rect, fill=(1, 1, 1))
         page_obj.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
 
         if new_text.strip():
             final_size = float(size) if size is not None else orig_size
-            insert_rect = fitz.Rect(
-                rect.x0,
-                rect.y0,
-                min(page_obj.rect.x1 - 8, max(rect.x1, rect.x0 + 120)),
-                min(page_obj.rect.y1 - 8, max(rect.y1 + final_size, rect.y0 + final_size * 2)),
+            target_font = font or orig_font
+            remaining_lines = _collect_page_lines(page_obj)
+
+            # Bound right side strictly before any same-band horizontal neighbor
+            right_neighbors = [
+                ln
+                for ln in remaining_lines
+                if ln["rect"].x0 >= rect.x1 - 2.0
+                and ln["rect"].y0 < max(rect.y1, rect.y0 + final_size * 1.4)
+                and ln["rect"].y1 > rect.y0 + 1.0
+            ]
+            max_right_x1 = min(
+                [page_obj.rect.x1 - 8.0] + [ln["rect"].x0 - 4.0 for ln in right_neighbors]
             )
+            align_key = align.lower() if align and align.lower() in _ALIGN_MAP else "left"
+            target_x0 = rect.x0
+
+            font_key_measure = _normalize_font_choice(target_font)
+            try:
+                if _contains_devanagari(new_text) and _contains_latin_alpha(new_text):
+                    lat_f = _load_font_obj("noto-sans" if font_key_measure == "noto-sans-devanagari" else font_key_measure)
+                    dev_f = _load_font_obj("noto-sans-devanagari")
+                    max_line_w = max(
+                        (_measure_mixed_width(ln, lat_f, dev_f, final_size) for ln in new_text.splitlines() or [""]),
+                        default=rect.width,
+                    )
+                else:
+                    f_obj = _load_font_obj(detect_script_font_for_text(new_text, preferred_font=font_key_measure))
+                    max_line_w = max(
+                        (f_obj.text_length(ln, fontsize=final_size) for ln in new_text.splitlines() or [""]),
+                        default=rect.width,
+                    )
+            except Exception:
+                max_line_w = rect.width
+
+            if right_neighbors:
+                target_x1 = min(max_right_x1, max(rect.x1, rect.x0 + max_line_w + 8.0))
+            else:
+                # Expand cleanly into available page margin when no right-hand column exists,
+                # so adding words like "and Time" at the end of a line keeps them on that same line.
+
+                left_margin = max(24.0, rect.x0 - page_obj.rect.x0)
+                page_margin_x1 = min(
+                    max_right_x1,
+                    page_obj.rect.x1 - max(24.0, left_margin * 0.65),
+                )
+                doc_col_x1 = max([rect.x1] + [ln["rect"].x1 for ln in remaining_lines])
+                single_line_cap = min(page_margin_x1, max(rect.x1, doc_col_x1) + 120.0)
+
+                if align_key == "center":
+                    left_neighbors = [
+                        ln
+                        for ln in remaining_lines
+                        if ln["rect"].x1 <= rect.x0 + 2.0
+                        and ln["rect"].y0 < max(rect.y1, rect.y0 + final_size * 1.4)
+                        and ln["rect"].y1 > rect.y0 + 1.0
+                    ]
+                    min_left_x0 = max([page_obj.rect.x0 + 16.0] + [ln["rect"].x1 + 4.0 for ln in left_neighbors])
+                    desired_w = min(max_right_x1 - min_left_x0, max(rect.width, max_line_w + 12.0))
+                    half_extra = max(0.0, (desired_w - rect.width) / 2.0)
+                    target_x0 = max(min_left_x0, rect.x0 - half_extra)
+                    target_x1 = min(max_right_x1, rect.x1 + half_extra)
+                elif max_line_w + 8.0 <= (single_line_cap - rect.x0):
+                    target_x1 = min(max_right_x1, max(rect.x1, rect.x0 + max_line_w + 8.0))
+                else:
+                    target_x1 = min(
+                        max_right_x1,
+                        max(rect.x1, min(page_margin_x1, max(doc_col_x1 + 24.0, rect.x0 + 220.0))),
+                    )
+            target_x1 = max(target_x0 + 20.0, target_x1)
+
+            needed_h = _measure_needed_text_height(
+                new_text,
+                width=target_x1 - target_x0,
+                fontsize=final_size,
+                font_name=target_font,
+            )
+
+            cutoff_y = rect.y0 + min(max(4.0, rect.height * 0.4), max(4.0, final_size * 0.6))
+            # If no independent right-side column exists alongside `rect`, shift entire rows below so tables/columns stay aligned
+            if right_neighbors:
+                below_lines = [
+                    ln
+                    for ln in remaining_lines
+                    if ln["rect"].y0 >= cutoff_y
+                    and ln["rect"].x0 < max_right_x1 + 2.0
+                    and ln["rect"].x1 > rect.x0 - 8.0
+                ]
+            else:
+                below_lines = [
+                    ln
+                    for ln in remaining_lines
+                    if ln["rect"].y0 >= cutoff_y
+                ]
+
+            if below_lines:
+                nearest_below_y0 = min(ln["rect"].y0 for ln in below_lines)
+                available_h = (nearest_below_y0 - 4.0) - rect.y0
+                if needed_h > available_h:
+                    desired_shift = (needed_h - available_h) + 4.0
+                    max_below_y1 = max(ln["rect"].y1 for ln in below_lines)
+                    possible_shift = max(0.0, (page_obj.rect.y1 - 8.0) - max_below_y1)
+                    actual_shift = min(desired_shift, possible_shift)
+                    if actual_shift > 1.5:
+                        for ln in below_lines:
+                            lr = ln["rect"]
+                            page_obj.add_redact_annot(
+                                fitz.Rect(lr.x0, lr.y0 + 0.5, lr.x1, max(lr.y0 + 2, lr.y1 - 0.5)),
+                                fill=(1, 1, 1),
+                            )
+                        page_obj.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE)
+                        for ln in below_lines:
+                            _reinsert_shifted_line(
+                                page_obj,
+                                ln,
+                                0.0,
+                                actual_shift,
+                                sibling_lines=below_lines,
+                            )
+                        safe_y1 = max(rect.y0 + 12.0, nearest_below_y0 + actual_shift - 4.0)
+                    else:
+                        safe_y1 = max(rect.y0 + 12.0, nearest_below_y0 - 3.0)
+                else:
+                    safe_y1 = max(rect.y0 + 12.0, nearest_below_y0 - 3.0)
+            else:
+                safe_y1 = min(
+                    page_obj.rect.y1 - 8.0,
+                    max(rect.y1 + final_size * 0.5, rect.y0 + needed_h + 4.0),
+                )
+
+            insert_rect = fitz.Rect(target_x0, rect.y0, target_x1, safe_y1)
             _insert_text_smart(
                 page_obj,
                 insert_rect,
                 new_text,
-                font_name=font or orig_font,
+                font_name=target_font,
                 fontsize=final_size,
                 color_hex=color or orig_color,
                 align=align,
+                allow_expand=False,
             )
         return _save_doc_bytes(doc)
 
@@ -1218,8 +2039,16 @@ def export_pages_as_images(
         )
 
         rendered: list[tuple[int, bytes]] = []
+        scale = dpi / 72.0
         for pno in target_pages:
-            pix = doc[pno - 1].get_pixmap(dpi=dpi, colorspace=colorspace, alpha=False)
+            page_obj = doc[pno - 1]
+            est_pixels = (page_obj.rect.width * scale) * (page_obj.rect.height * scale)
+            if est_pixels > MAX_RENDER_PIXELS:
+                raise PdfOperationError(
+                    f"Page {pno} render pixel budget exceeds safety cap ({MAX_RENDER_PIXELS} pixels). Lower DPI.",
+                    code="RENDER_BOMB_BLOCKED",
+                )
+            pix = page_obj.get_pixmap(dpi=dpi, colorspace=colorspace, alpha=False)
             if fmt_low == "png":
                 img_bytes = pix.tobytes("png")
             else:
@@ -2359,11 +3188,11 @@ def add_embedded_file(
     data: bytes,
     desc: str = "",
 ) -> bytes:
-    """Attach an embedded file inside the PDF."""
+    """Attach an embedded file inside the PDF using a sanitized basename."""
     if not name or not data:
         raise PdfOperationError("Embedded file name and data are required.")
+    clean_name = sanitize_filename(name, fallback="attachment.bin")
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
-        clean_name = Path(name).name
         if clean_name in doc.embfile_names():
             doc.embfile_del(clean_name)
         doc.embfile_add(clean_name, data, filename=clean_name, desc=desc or clean_name)
@@ -2371,11 +3200,12 @@ def add_embedded_file(
 
 
 def extract_embedded_file(pdf_bytes: bytes, name: str) -> bytes:
-    """Extract bytes of an embedded file by name."""
+    """Extract bytes of an embedded file by sanitized name."""
+    clean_name = sanitize_filename(name, fallback="")
     with fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
-        if name not in doc.embfile_names():
-            raise PdfOperationError(f"Embedded file '{name}' not found.", code="NOT_FOUND")
-        return bytes(doc.embfile_get(name))
+        if not clean_name or clean_name not in doc.embfile_names():
+            raise PdfOperationError(f"Embedded file '{clean_name or name}' not found.", code="NOT_FOUND")
+        return bytes(doc.embfile_get(clean_name))
 
 
 def list_ocg_layers(pdf_bytes: bytes) -> list[dict[str, Any]]:

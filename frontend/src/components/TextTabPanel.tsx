@@ -39,6 +39,7 @@ import {
 } from '../api/client';
 import { useEditorStore } from '../store/useEditorStore';
 import type { PdfTableItem, TextBlockItem, TextExtractFormat } from '../types';
+import { resolvePreviewFontFamily, useAvailableFonts } from '../utils/fonts';
 
 interface TextTabPanelProps {
   fileId: string;
@@ -46,6 +47,11 @@ interface TextTabPanelProps {
   textBlocks: TextBlockItem[];
   onEditOperation: (op: string, payload: Record<string, unknown>, label: string) => Promise<void>;
 }
+
+const FALLBACK_FONT_OPTIONS = [
+  { id: 'noto-sans', label: 'Noto Sans (Default)', css_family: 'PdfNotoSans', rtl: false, sample_text: 'Sample Text', family: 'Noto Sans', category: 'sans', scripts: ['Latin'], available: true, file_url: '/api/fonts/noto-sans/file' },
+  { id: 'noto-sans-devanagari', label: 'Noto Sans Devanagari (Hindi)', css_family: 'PdfNotoDevanagari', rtl: false, sample_text: 'नमस्ते', family: 'Noto Sans Devanagari', category: 'indic', scripts: ['Devanagari'], available: true, file_url: '/api/fonts/noto-sans-devanagari/file' },
+];
 
 export function TextTabPanel({
   fileId,
@@ -84,26 +90,43 @@ export function TextTabPanel({
 
   const clickToEditActive = useEditorStore((s) => s.clickToEditActive);
   const selectedTextBlock = useEditorStore((s) => s.selectedTextBlock);
+  const selectedBlockTargetBox = useEditorStore((s) => s.selectedBlockTargetBox);
   const textboxPlacementMode = useEditorStore((s) => s.textboxPlacementMode);
   const textboxBox = useEditorStore((s) => s.textboxBox);
   const busyMessage = useEditorStore((s) => s.busyMessage);
 
   const setClickToEditActive = useEditorStore((s) => s.setClickToEditActive);
   const setSelectedTextBlock = useEditorStore((s) => s.setSelectedTextBlock);
+  const setSelectedBlockTargetBox = useEditorStore((s) => s.setSelectedBlockTargetBox);
+  const setSelectedBlockPreview = useEditorStore((s) => s.setSelectedBlockPreview);
   const setTextboxPlacementMode = useEditorStore((s) => s.setTextboxPlacementMode);
   const setTextboxBox = useEditorStore((s) => s.setTextboxBox);
+  const setTextboxDraft = useEditorStore((s) => s.setTextboxDraft);
+  const setMobileSheetOpen = useEditorStore((s) => s.setMobileSheetOpen);
   const showToast = useEditorStore((s) => s.showToast);
+
+  const { fonts: bundledFonts } = useAvailableFonts();
+  const fontOptions = bundledFonts.length > 0 ? bundledFonts : FALLBACK_FONT_OPTIONS;
 
   useEffect(() => {
     if (selectedTextBlock) {
       setBlockText(selectedTextBlock.text);
-      setBlockFont(
-        selectedTextBlock.font.toLowerCase().includes('devanagari')
-          ? 'noto-sans-devanagari'
-          : 'noto-sans',
-      );
-      setBlockSize(Math.max(8, Math.round(selectedTextBlock.size)));
+      const low = selectedTextBlock.font.toLowerCase();
+      if (low.includes('devanagari')) setBlockFont('noto-sans-devanagari');
+      else if (low.includes('arabic')) setBlockFont('noto-sans-arabic');
+      else if (low.includes('noto') && low.includes('serif')) setBlockFont('noto-serif');
+      else if (low.includes('noto') && low.includes('mono')) setBlockFont('noto-sans-mono');
+      else if (low.includes('noto') && low.includes('bold')) setBlockFont('noto-sans-bold');
+      else if (!low.includes('noto') && (low.includes('helv') || low.includes('arial') || low.includes('calibri')) && low.includes('bold')) setBlockFont('hebo');
+      else if (!low.includes('noto') && (low.includes('helv') || low.includes('arial') || low.includes('calibri'))) setBlockFont('helv');
+      else if (!low.includes('noto') && (low.includes('times') || low.includes('tiro'))) setBlockFont('times');
+      else if (!low.includes('noto') && (low.includes('cour') || low.includes('courier'))) setBlockFont('cour');
+      else if (low.includes('serif')) setBlockFont('noto-serif');
+      else if (low.includes('mono')) setBlockFont('noto-sans-mono');
+      else setBlockFont('noto-sans');
+      setBlockSize(Math.max(6, Number((selectedTextBlock.size || 12).toFixed(1))));
       setBlockColor(selectedTextBlock.color || '#111827');
+      setBlockAlign(selectedTextBlock.align || 'left');
     }
   }, [selectedTextBlock]);
 
@@ -111,6 +134,52 @@ export function TextTabPanel({
     setExtractedOutput('');
     setTables(null);
   }, [fileId]);
+
+  useEffect(() => {
+    if (!selectedTextBlock) {
+      setSelectedBlockPreview(null);
+      return;
+    }
+    setSelectedBlockPreview({
+      text: blockText,
+      font: blockFont,
+      fontFamily: resolvePreviewFontFamily(blockFont, fontOptions),
+      size: blockSize,
+      color: blockColor,
+      align: blockAlign,
+      rtl: Boolean(fontOptions.find((f) => f.id === blockFont)?.rtl),
+    });
+  }, [
+    selectedTextBlock,
+    blockText,
+    blockFont,
+    blockSize,
+    blockColor,
+    blockAlign,
+    fontOptions,
+    setSelectedBlockPreview,
+  ]);
+
+  useEffect(() => {
+    setTextboxDraft({
+      text: boxText,
+      font: boxFont,
+      fontFamily: resolvePreviewFontFamily(boxFont, fontOptions),
+      size: boxSize,
+      color: boxColor,
+      align: boxAlign,
+      rtl: Boolean(fontOptions.find((f) => f.id === boxFont)?.rtl),
+    });
+  }, [boxText, boxFont, boxSize, boxColor, boxAlign, fontOptions, setTextboxDraft]);
+
+  const blockMoved = Boolean(
+    selectedTextBlock &&
+      selectedBlockTargetBox &&
+      (Math.abs(selectedBlockTargetBox.x - selectedTextBlock.bbox.x) > 0.002 ||
+        Math.abs(selectedBlockTargetBox.y - selectedTextBlock.bbox.y) > 0.002 ||
+        Math.abs(selectedBlockTargetBox.width - selectedTextBlock.bbox.width) > 0.003 ||
+        Math.abs(selectedBlockTargetBox.height - selectedTextBlock.bbox.height) > 0.003),
+  );
 
   const pageBlocks = textBlocks.filter((b) => b.page === selectedPage);
 
@@ -297,6 +366,42 @@ export function TextTabPanel({
                   onChange={(e) => setBlockText(e.target.value)}
                   inputProps={{ 'data-testid': 'block-edit-textarea' }}
                 />
+                <FormControl size="small" fullWidth>
+                  <InputLabel>Font</InputLabel>
+                  <Select
+                    label="Font"
+                    value={blockFont}
+                    onChange={(e) => setBlockFont(e.target.value)}
+                    data-testid="block-font-select"
+                  >
+                    {fontOptions.map((opt) => (
+                      <MenuItem key={opt.id} value={opt.id}>
+                        {opt.label}
+                      </MenuItem>
+                    ))}
+                    <MenuItem value="helv">Helvetica</MenuItem>
+                    <MenuItem value="hebo">Helvetica Bold</MenuItem>
+                    <MenuItem value="times">Times</MenuItem>
+                    <MenuItem value="cour">Courier</MenuItem>
+                  </Select>
+                </FormControl>
+                <Paper
+                  variant="outlined"
+                  data-testid="block-font-live-preview"
+                  sx={{
+                    p: 1,
+                    bgcolor: 'background.default',
+                    fontFamily: resolvePreviewFontFamily(blockFont, fontOptions),
+                    fontSize: `${Math.min(20, Math.max(11, blockSize))}px`,
+                    color: blockColor,
+                    textAlign: blockAlign as 'left' | 'center' | 'right',
+                    direction: fontOptions.find((f) => f.id === blockFont)?.rtl ? 'rtl' : 'ltr',
+                    whiteSpace: 'pre-wrap',
+                    wordBreak: 'break-word',
+                  }}
+                >
+                  {blockText || fontOptions.find((f) => f.id === blockFont)?.sample_text || 'Font preview'}
+                </Paper>
                 <Stack direction="row" spacing={1}>
                   <TextField
                     size="small"
@@ -304,6 +409,7 @@ export function TextTabPanel({
                     label="Size"
                     value={blockSize}
                     onChange={(e) => setBlockSize(Number(e.target.value) || 12)}
+                    inputProps={{ min: 6, max: 72, step: 0.5 }}
                     sx={{ width: 85 }}
                   />
                   <TextField
@@ -327,6 +433,20 @@ export function TextTabPanel({
                     </Select>
                   </FormControl>
                 </Stack>
+                <Typography variant="caption" color="text.secondary">
+                  Tip: Drag the blue box directly on the PDF page to move or resize it in real time.
+                </Typography>
+                {blockMoved && (
+                  <Button
+                    size="small"
+                    variant="text"
+                    data-testid="reset-block-position-btn"
+                    onClick={() => setSelectedBlockTargetBox({ ...selectedTextBlock.bbox })}
+                  >
+                    Reset Position ({Math.round((selectedBlockTargetBox?.x ?? 0) * 100)}%,{' '}
+                    {Math.round((selectedBlockTargetBox?.y ?? 0) * 100)}%)
+                  </Button>
+                )}
                 <Button
                   size="small"
                   variant="contained"
@@ -338,17 +458,20 @@ export function TextTabPanel({
                       {
                         page: selectedTextBlock.page,
                         box: selectedTextBlock.bbox,
+                        ...(blockMoved && selectedBlockTargetBox
+                          ? { target_box: selectedBlockTargetBox }
+                          : {}),
                         new_text: blockText,
                         font: blockFont,
                         size: blockSize,
                         color: blockColor,
                         align: blockAlign,
                       },
-                      'Updated text block',
+                      blockMoved ? 'Moved and updated text block' : 'Updated text block',
                     )
                   }
                 >
-                  Save Block
+                  {blockMoved ? 'Save & Move Block' : 'Save Block'}
                 </Button>
               </Stack>
             )}
@@ -385,13 +508,30 @@ export function TextTabPanel({
                 onChange={(e) => setBoxFont(e.target.value)}
                 data-testid="textbox-font-select"
               >
-                <MenuItem value="noto-sans">Noto Sans (Default)</MenuItem>
-                <MenuItem value="noto-sans-devanagari">Noto Sans Devanagari (Hindi)</MenuItem>
+                {fontOptions.map((opt) => (
+                  <MenuItem key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </MenuItem>
+                ))}
                 <MenuItem value="helv">Helvetica</MenuItem>
                 <MenuItem value="times">Times</MenuItem>
                 <MenuItem value="cour">Courier</MenuItem>
               </Select>
             </FormControl>
+            <Paper
+              variant="outlined"
+              data-testid="textbox-font-live-preview"
+              sx={{
+                p: 0.75,
+                bgcolor: 'background.default',
+                fontFamily: resolvePreviewFontFamily(boxFont, fontOptions),
+                fontSize: '0.85rem',
+                color: boxColor,
+                direction: fontOptions.find((f) => f.id === boxFont)?.rtl ? 'rtl' : 'ltr',
+              }}
+            >
+              {boxText.trim() || fontOptions.find((f) => f.id === boxFont)?.sample_text || 'Live font preview'}
+            </Paper>
 
             <Stack direction="row" spacing={1}>
               <TextField
@@ -449,22 +589,32 @@ export function TextTabPanel({
               />
             </Stack>
 
+            <Typography variant="caption" color="text.secondary">
+              Drag the green box on the PDF page to position your text in real time before adding.
+            </Typography>
+
             <Stack direction="row" spacing={1}>
               <Button
                 size="small"
                 variant={textboxPlacementMode ? 'contained' : 'outlined'}
-                onClick={() => setTextboxPlacementMode(!textboxPlacementMode)}
+                data-testid="textbox-drag-mode-btn"
+                onClick={() => {
+                  const next = !textboxPlacementMode;
+                  setTextboxPlacementMode(next);
+                  if (next) setMobileSheetOpen(false);
+                }}
                 fullWidth
               >
-                {textboxPlacementMode ? 'Hide Box' : 'Preview Box'}
+                {textboxPlacementMode ? 'Hide Box' : 'Drag on Page'}
               </Button>
               <Button
                 size="small"
                 variant="contained"
                 disabled={!boxText.trim() || Boolean(busyMessage)}
                 data-testid="add-textbox-submit-btn"
-                onClick={() =>
-                  onEditOperation(
+                onClick={async () => {
+                  const prevIdx = useEditorStore.getState().historyIndex;
+                  await onEditOperation(
                     'add_textbox',
                     {
                       page: selectedPage,
@@ -476,8 +626,11 @@ export function TextTabPanel({
                       align: boxAlign,
                     },
                     `Added textbox to page ${selectedPage}`,
-                  )
-                }
+                  );
+                  if (useEditorStore.getState().historyIndex !== prevIdx) {
+                    setBoxText('');
+                  }
+                }}
                 fullWidth
               >
                 Add Textbox

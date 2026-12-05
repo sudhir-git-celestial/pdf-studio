@@ -75,6 +75,9 @@ const OptimizeTabPanel = lazy(() =>
 const OcrTabPanel = lazy(() =>
   import('./OcrTabPanel').then((m) => ({ default: m.OcrTabPanel })),
 );
+const TranslateTabPanel = lazy(() =>
+  import('./TranslateTabPanel').then((m) => ({ default: m.TranslateTabPanel })),
+);
 const MoreTabPanel = lazy(() =>
   import('./MoreTabPanel').then((m) => ({ default: m.MoreTabPanel })),
 );
@@ -847,6 +850,20 @@ export function RightPanel({
               fileId={fileId}
               pageCount={pageCount}
               onOcrPdfReady={onPushExternalVersion}
+            />
+          </Suspense>
+        )}
+
+        {/* TRANSLATE TAB */}
+        {activeTab === 'translate' && (
+          <Suspense fallback={<TabFallback />}>
+            <TranslateTabPanel
+              fileId={fileId}
+              pageCount={pageCount}
+              isScannedHint={isScannedHint}
+              textBlocks={textBlocks}
+              onTranslatedPdfReady={onPushExternalVersion}
+              onJumpToOcr={() => setActiveTab('ocr')}
             />
           </Suspense>
         )}
