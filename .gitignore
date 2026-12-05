@@ -1,0 +1,33 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Python / Backend
+backend/.venv/
+**/__pycache__/
+**/*.py[cod]
+**/.pytest_cache/
+*.egg-info/
+.coverage
+
+# Frontend / Node / Build
+**/node_modules/
+frontend/dist/
+**/*.tsbuildinfo
+
+# Playwright & Generated Test Fixtures
+e2e/playwright-report/
+e2e/test-results/
+e2e/fixtures/
+blob-report/
+
+# Temporary runtime files
+tmp/
+*.log
